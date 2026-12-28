@@ -1,0 +1,50 @@
+# Mac and Python development files
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local settings, credentials and test results
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+esp32/include/local_secrets.h
+esp32/include/audio_pair.h
+esp32/.pio/
+/.local/
+/data/
+/logs/
+*.log
+
+# Local model weights, caches and device firmware
+/models/
+/.cache/
+/firmware/
+*.safetensors
+*.onnx
+*.pt
+*.pth
+
+# Keep accidental audio captures and household databases out of Git
+*.wav
+*.pcm
+*.flac
+*.m4a
+*.mp3
+*.aiff
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Local admin console
+/web/node_modules/
+/web/dist/
+/web/test-results/
+/web/playwright-report/

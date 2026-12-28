@@ -1,0 +1,140 @@
+.phone-intro,
+.phone-invite {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+}
+.phone-intro .tile {
+  margin-bottom: 5px;
+}
+.phone-intro .count,
+.phone-invite .count {
+  font-variant-numeric: tabular-nums;
+  margin-top: 3px;
+}
+.phone-invite svg {
+  border-radius: 15px;
+  border: 1px solid var(--line);
+}
+.phone-options {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-block: 6px;
+}
+.phone-manual {
+  min-width: 0;
+  flex: 1;
+  color: #536a60;
+  font-size: 13px;
+}
+.phone-manual > strong {
+  display: block;
+  margin-top: 5px;
+  color: var(--ink);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.phone-manual div {
+  border-radius: 13px;
+  background: #eff6f1;
+  padding: 10px;
+  margin-top: 14px;
+}
+.phone-manual div strong {
+  display: block;
+  font-size: 23px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.16em;
+  text-indent: 0.16em;
+  color: var(--green);
+}
+@media (max-width: 440px) {
+  .phone-options {
+    flex-direction: column;
+  }
+  .phone-manual {
+    width: 100%;
+  }
+  .phone-manual div {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 16px;
+  }
+}
+.phone-certificate {
+  line-height: 1.7;
+  font-size: 13px;
+  color: #586c64;
+}
+.phone-certificate summary {
+  margin-top: 4px;
+  cursor: pointer;
+  color: var(--green);
+  font-weight: 600;
+}
+.phone-certificate code {
+  display: block;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+main.phone-pair {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: calc(env(safe-area-inset-top) + 24px) 17px calc(env(safe-area-inset-bottom) + 24px);
+}
+.phone-shell {
+  width: min(100%, 390px);
+  min-width: 0;
+}
+.phone-pair .logo,
+.phone-network {
+  justify-content: center;
+}
+.phone-pair form {
+  display: grid;
+  gap: 18px;
+  margin: 26px 0;
+  padding: 28px clamp(18px, 6vw, 30px);
+}
+.phone-pair form h1 {
+  font-size: 25px;
+  margin-bottom: -8px;
+}
+.phone-pair label {
+  font-size: 14px;
+  font-weight: 600;
+}
+.phone-pair input {
+  display: block;
+  margin-top: 9px;
+  font-size: 26px;
+  letter-spacing: 0.35em;
+  text-indent: 0.35em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  background: #f9fbf9;
+  padding-inline: 6px;
+}
+.phone-pair input::placeholder {
+  color: #a6b4ad;
+}
+.phone-pair .warnline {
+  margin: 0;
+}
+.phone-network {
+  display: flex;
+  align-items: center;
+  color: #586c64;
+  font-size: 13px;
+  gap: 6px;
+}

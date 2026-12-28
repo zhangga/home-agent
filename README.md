@@ -1,0 +1,108 @@
+# Home Agent · 麦克
+
+**[架构设计与验收条件](docs/design.md)是本项目唯一的设计依据。**
+
+Home Agent 是家庭内部使用的语音与微信协同助理，坚持**体验优先、标准实例、零正则**原则：
+
+- **标准 SuperAgent 实例**：客厅助手「麦克」（`homeagent`）与按需启用的家庭成员个人助手均为标准 `ovsa` / SuperAgent 实例，共用同一套发行包、Skills 和 MCP 机制。
+- **统一 `home-mcp` 与双层家庭记忆**：
+  - **确定性事实层**（`~/.home-agent/household.db`，SQLite WAL）：任意物品位置、日程与周期提醒、共享清单（买菜/购物/出行）、家庭成员档案（家长/成人/儿童角色）及 5 秒可取消传话，由标准 MCP 工具 `home-mcp` 读写，彻底取消手写正则与内部 hook。
+  - **软性语义记忆层**：家庭偏好、习惯与长期背景直接交由麦克的标准 OpenViking 家庭空间沉淀。
+- **纯 I/O 客厅语音服务**：Mac 负责收音（支持客厅 XVF3800 无线阵列或 Mac 本机麦克风/耳机热切换）、本地 MLX/FunASR 转写、声纹个性化标签、本地快指令（停播、5 秒传话极速取消、报时、倒计时）以及按句流水线 TTS 播报（Kokoro MLX 或 Mac 系统语音）。
+
+---
+
+## 快速上手
+
+### 1. 给个人微信实例挂载 `home-mcp` 并登记家庭成员
+
+```bash
+# 只为选定的已有实例挂载 home-mcp（示例实例 alice），不改变它的模型
+PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup mount alice
+ovsa restart alice --wait
+
+# 登记家庭成员档案（本地持久化在 ~/.home-agent/household.db，不进 Git）
+PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup upsert-member \
+  --id dad --name 爸爸 --role parent --aliases "老公" --instance-id alice --voice-id B
+
+# 查看当前成员、事实统计与实例状态
+PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup status
+```
+
+### 2. 注册并启动标准麦克实例（`homeagent`）
+
+先确认 `ovsa` 已安装并有 `~/.ov-superagent/config.json`。在仓库根目录执行下列命令。首次注册和更新已有实例任选其一。
+
+**首次注册**必须同时选择运行时和模型。下面以 `codex` 为例，把「模型ID」替换成该运行时可用的模型。使用 Antigravity 时把 `codex` 换成 `agy`，从 `agy models` 选择模型。可先在注册命令末尾加 `--dry-run` 预览。
+
+```bash
+PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup setup-mike \
+  --runtime codex --model "模型ID"
+ovsa start homeagent
+ovsa status
+```
+
+**已有麦克**直接运行 `setup-mike` 即可更新 `home-voice` 和 `home-mcp`。脚本优先沿用麦克当前的运行时和实际模型，离线时沿用已保存的配置。无法确定时会提示补充参数。
+
+```bash
+PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup setup-mike --dry-run
+# 确认预览后再写入，重启麦克使更新生效
+PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup setup-mike
+ovsa restart homeagent --wait
+```
+
+在同一运行时换模型可只传 `--model`。跨运行时切换要同时传 `--runtime` 和 `--model`。若只想挂载家庭工具，用 `mount homeagent`，不改实例配置。实例不存在或无法判断运行时时，`mount` 需要显式指定 `--runtime`。详见[配置说明](docs/config-guide.md)。
+
+### 3. 启动 Mac 语音服务与本机管理页
+
+```bash
+./scripts/service.sh install   # 首次安装 macOS LaunchAgent
+./scripts/service.sh restart   # 重启常驻语音服务
+./scripts/service.sh status    # 查看服务状态与日志
+```
+
+在 Mac 上打开管理页 [http://127.0.0.1:8765/](http://127.0.0.1:8765/)：
+- 查看阵列连接状态、唤醒名字、标准 `homeagent` 在线状态；
+- 支持一键切换到 **Mac 本机麦克风/耳机** 和 **Mac 系统语音** 方便日常开发调试；
+- 逐人登记与测试声纹（声纹仅作个性化标签，认不出时照常响应家庭提问）；
+- 通过局域网手机扫码配对在客厅完成声纹登记。
+
+---
+
+## 在客厅与微信试玩
+
+- **本地快指令（毫秒级响应）**：`麦克，倒计时 8 分钟` / `5 分钟后叫我关火` / `倒计时还有多久` / `取消倒计时` / `现在几点了` / `停`
+- **跨入口确定性事实**：
+  - 客厅说 `麦克，记一下孩子医保卡在主卧床头柜` → 微信里问个人助手 `孩子医保卡在哪儿？` 立即查到；
+  - 微信里说 `买菜清单加两盒牛奶和一斤鸡蛋` → 客厅问 `麦克，买菜清单有什么？` 立即同步；
+  - 支持周期提醒（如 `每周三晚上八点提醒交作业`）。
+- **微信让麦克在客厅代播**
+  - 给已挂载 `home-mcp` 的个人微信助手发文字或语音「帮我在客厅播报，大家吃饭啦」。麦克会用当前合成音色念出「爸爸说，大家吃饭啦」。发件人称呼来自家庭成员档案。微信语音需要有转写文字，原声不会转播。
+  - 代播跟随管理页选择的输出设备。微信工具最多等 8 秒返回当前进度。只有播放器确认整条播放完成后才算成功。可追问「刚才那条播完了吗」，或在[家庭记忆](http://127.0.0.1:8765/#memory)的「传话记录」中查看结果。
+  - 访客模式和免打扰期间（默认 22:00–07:00）不播。等待播放超过 30 秒会过期，喊停或断线后不会重播。
+- **5 秒可取消传话与客厅兜底**：
+  - 客厅说 `麦克，告诉妈妈今晚不用做饭了` → 麦克复述并在 5 秒后经收件人标准实例原生 `owner-notices` 推送至微信；期间直接说 `取消` 或 `别发了` 立即撤回；
+  - 收件人无个人实例或微信投递超时时，在非免打扰时段（非 22:00–07:00）自动走客厅音箱播报兜底。
+- **连续接力对话**　思考、播报和播完后 12 秒内，麦克在本机判断没叫名字的新一句话是否接着本轮问答。无关闲聊不打断，明确纠正立即改答，普通追问等当前回答播完再接。家人可以接力追问。换话题时重新叫“麦克”，要停播就说“停”。[本地判断模型与使用说明](docs/admin.md#常驻唤醒)
+
+---
+
+## 开发与测试
+
+```bash
+# 运行全部 Python 自动化测试（含 home-mcp、标准语音链路、Mac 本机音频与无线播报）
+PYTHONPATH=src:tests HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  .venv/bin/python -B -m unittest discover -s tests -p "test_*.py"
+```
+
+更多硬件与操作文档：
+- [设计方案（唯一架构依据）](docs/design.md) · [配置与使用说明（模型 / 麦克职责 / 成员档案）](docs/config-guide.md)
+- [客厅语音频道提示词](docs/home-voice-prompt.md)
+- [无线播报指南](docs/wifi-playback.md) · [无线主机发现](docs/wireless-setup.md) · [USB 对照指南](docs/macbook-setup.md)
+- [声纹操作指南](docs/speakers.md) · [管理页指南](docs/admin.md) · [本地语音合成对照](docs/local-tts-research.md)
+
+**只提交代码、文档和虚构样例。** 本机配置、设备序列号、家庭数据库和声纹档案均不进仓库；音频仅在内存中处理不落盘。
+
+## 开源协议
+
+本项目基于 [Apache License 2.0](LICENSE) 开源。

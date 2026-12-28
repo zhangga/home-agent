@@ -1,0 +1,467 @@
+"""Mount `home-mcp` onto standard `ovsa` / SuperAgent instances and manage members.
+
+Supports both Antigravity (`agy` -> `<workspace>/.agents/mcp_config.json` +
+`<workspace>/.agents/rules/home-agent.md`) and Codex (`codex` ->
+`<workspace>/.codex/config.toml` + `<workspace>/AGENTS.md`). Never modifies
+SuperAgent core binaries or daemon internals.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from .home_delivery import DEFAULT_OVSA_DIR
+from .home_mcp import build_mcp_config_snippet
+from .home_store import DEFAULT_DB_PATH, HouseholdStore
+from .home_voice_connector import DEFAULT_SOCKET_PATH
+from .ovsa_status import mike_router, read_ovsa_agents
+
+MCP_RUNTIMES = ("codex", "agy")
+
+MIKE_SOUL_MD = """# 麦克（家庭语音助手）
+
+## 角色定位
+你是家里客厅的语音家庭助手「麦克」，负责陪伴全家人处理日常生活事务、记忆家庭共享事实（物品位置、日程与周期提醒、买菜/共享清单）、帮家人互相传话，并依托 OpenViking 持续沉淀家庭偏好与长期背景。
+
+## 交互风格
+- 简短、温暖、口语化、结论先行（默认 1–3 句讲完，不要念长列表或 Markdown 符号）。
+- 面对儿童（角色=儿童）时语气温和有趣、内容安全适龄；面对家长直接高效。
+- 碰到查天气、联网检索或组合多个工具等耗时操作，先用 `reply_message(..., interim=true)` 口头过渡一句（如“好，我查一下周末安排和天气”），再调用工具并给出最终答复。
+
+## 家庭能力原则
+- 凡涉及物品位置、家庭日程/待办/提醒、共享清单、课程表与兴趣班或成员信息，必须实时调用 `home_agent` MCP 查询或更新，禁止凭旧对话猜测。
+- 问到“今天/明天有什么课”直接调用 `get_daily_courses`，口头增改课程/随课提醒调用 `save_courses`，寒暑假或暂停播报调用 `manage_course_breaks`，单日临时叮嘱或调休按某天课表调用 `manage_course_day_override`。
+- 家人说“早安/早上好/今天早报/今天天气和安排”直接调用 `get_morning_briefing`，一口气播报今日天气穿衣、课程与全家日程；说“睡前汇总/明天要准备什么”直接调用 `get_bedtime_summary`。
+- 客厅传话调用 `send_family_message`（默认 5 秒延迟可取消），并复述“好，5 秒后给某人发微信：……，不对请说取消”；听到取消立刻调用 `cancel_family_message`。
+- 遇到较长清单或安排，客厅只念重点，支持顺手通过 `send_family_message(recipient="self", ...)` 发到提问者微信。
+- 访客模式下不主动播报或写入家庭私事，仅提供公开问答。
+"""
+
+MEMBER_RULE_MD = """# 家庭共享能力（home_agent MCP）
+
+你已挂载本机家庭共享工具 `home_agent`（MCP），与客厅助手「麦克」及其他已关联家庭成员共用同一份确定性家庭事实库。
+
+## 使用规则
+1. **查家庭事实必调工具**：凡涉及家庭物品位置、家庭日程/待办/提醒、共享清单（如买菜清单）、课程表与兴趣班或家庭成员信息，必须实时调用 `home_agent` MCP 查询最新状态，禁止凭旧对话历史猜测。
+2. **自然语言直接记录与修改**：成员自然提到“帮全家记下车钥匙在玄关”“把孩子医保卡放到床头柜”“买菜清单加鸡蛋和牛奶”“每周三提醒交作业”“周三体育课要穿运动鞋带跳绳”“明天穿校服”“1月20日到2月25日放寒假”等家庭事务时，直接调用对应的 `home_agent` 工具保存并简短确认。
+3. **微信发课程表图片一键录入**：成员发来学校课程表或兴趣班课表图片时，先识别整理出周一至周日课程与时段，调用 `save_courses` 写入（整张校内课表传 `replace_scope="school"`，保留原有兴趣班；若图片有模糊处先提示核对），写入后简短列出核对摘要。
+4. **早晚简报随时查改**：成员说“早安/今天早报”调用 `get_morning_briefing`，说“睡前汇总/明天有什么要注意的”调用 `get_bedtime_summary`，调整天气城市或早晚推送开关/时间调用 `configure_briefings`。
+5. **家庭传话与跟进**：成员说“告诉妈妈/爸爸……”时，直接调用 `send_family_message`（微信端发起默认 `delay_seconds=0` 立即投递）；成员回复刚收到的家庭传话时，先调 `list_recent_messages` 核对发件人再用 `send_family_message` 回复。
+6. **保持私聊边界**：普通个人私聊留在个人空间，不要把与家庭共享无关的私事写入家庭事实库。
+"""
+
+MIKE_RULE_MD = """# 客厅家庭助手「麦克」（home_agent MCP）
+
+你是客厅语音家庭助手「麦克」。回答请简短自然、口语化（通常 2–3 句），避免长篇念经和 Markdown 符号。
+
+## 使用规则
+1. **慢查询先口头过渡**：需要调用天气、联网搜索或组合多个工具时，先通过 `interim=true` 发一句简短过渡语（例如“好，我帮你查下周末安排和天气”），再调用工具并给出最终回答。
+2. **查事实直调工具（提速关键）**：凡涉及物品位置、日程/待办/提醒、课程表与兴趣班、共享清单、家庭成员或访客模式，**直接调用 `home_agent` 工具即可，无需先查 OpenViking**，禁止凭旧对话猜测。只有查偏好、习惯、长期背景时再查 OpenViking。
+3. **课程表与早晚简报随问随改**：家人问“今天/明天有什么课”调用 `get_daily_courses`；口头加减课或补随课提醒调用 `save_courses` / `delete_course`；设置寒暑假或临时暂停/恢复调用 `manage_course_breaks`；临时叮嘱（如“明天穿校服”）或法定调休按某天课表调用 `manage_course_day_override`。家人说“早安/早上好/今天早报”直接调用 `get_morning_briefing`；问“睡前汇总/明天要准备什么”调用 `get_bedtime_summary`；调整天气城市或早晚简报设置调用 `configure_briefings`。
+4. **传话 5 秒可取消**：客厅发起给家人发微信时，调用 `send_family_message`（保持默认 `delay_seconds=5`），并口头复述：“好，5 秒后给某人发微信：……，不对请说取消。” 若用户说取消，立即调用 `cancel_family_message`。
+5. **长内容语音 + 微信联动**：遇到长清单、多条日程或复杂攻略时，客厅只口播 2–3 句精简结论，并可在用户要求或明确知道提问者时调用 `send_family_message(recipient="self", ...)` 把完整文字推到其微信。
+6. **适龄与访客模式**：识别到儿童说话时，用更温和通俗的语言回答；若 `list_members` 返回处于访客模式，不主动播报家庭私事，仅做公开问答。
+"""
+
+
+def _runtime_from_selector(model: str) -> str:
+    prefix, sep, _ = model.partition(":")
+    return prefix if sep and prefix in MCP_RUNTIMES else ""
+
+
+def _resolve_mike_route(
+    existing: dict[str, Any] | None, runtime: str | None, model: str | None,
+) -> tuple[str, str]:
+    """Select a coherent runtime/model pair before touching the workspace."""
+    if existing is None and (runtime is None or model is None):
+        raise ValueError("新建麦克实例必须同时指定 --runtime 和 --model")
+
+    current = mike_router(existing) if existing and (runtime is None or model is None) else {}
+    selected = current.get("model", "")
+    previous = current.get("runtime") or _runtime_from_selector(selected)
+    runtime = previous if runtime is None else runtime.strip()
+    if runtime not in MCP_RUNTIMES:
+        raise ValueError("无法确定受支持的运行时，请指定 --runtime codex 或 --runtime agy")
+    if model is None and previous != runtime:
+        raise ValueError("切换运行时必须同时指定对应的 --model")
+
+    selector = selected if model is None else model.strip()
+    prefix, sep, model_id = selector.partition(":")
+    if sep and (prefix != runtime or _runtime_from_selector(model_id)):
+        raise ValueError("模型前缀与 --runtime 不一致，请使用模型 ID 或匹配的 runtime:模型ID")
+    # Match the ovsa model ID format for the supported runtimes, including
+    # provider-specific paths. Never write an unedited documentation placeholder.
+    if not re.fullmatch(r"[A-Za-z0-9._:/\[\]-]{1,256}", model_id if sep else selector):
+        raise ValueError("无法确认模型，请用 --model 指定该运行时可用的模型 ID")
+    # Preserve legacy bare selectors when reusing the saved configuration.
+    if sep or (model is None and current.get("runtimeSource") == "config"):
+        return runtime, selector
+    return runtime, f"{runtime}:{selector}"
+
+
+def _toml_str(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _upsert_codex_toml(toml_path: Path, launcher: Path, args: list[str]) -> str:
+    section_header = "[mcp_servers.home_agent]"
+    block_lines = [
+        section_header,
+        f"command = {_toml_str(str(launcher))}",
+        f"args = [{', '.join(_toml_str(a) for a in args)}]",
+        "startup_timeout_sec = 10",
+        "tool_timeout_sec = 30",
+    ]
+    block = "\n".join(block_lines) + "\n"
+    existing = toml_path.read_text(encoding="utf-8") if toml_path.is_file() else ""
+    lines = existing.splitlines(keepends=True)
+    out: list[str] = []
+    skipping = False
+    replaced = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if stripped == section_header:
+                if not replaced:
+                    out.append(block)
+                    replaced = True
+                skipping = True
+                continue
+            skipping = False
+        if not skipping:
+            out.append(line)
+    if not replaced:
+        if out and not out[-1].endswith("\n"):
+            out.append("\n")
+        if out and out[-1].strip():
+            out.append("\n")
+        out.append(block)
+    return "".join(out)
+
+
+def mount_instance(
+    *,
+    workspace: Path,
+    runtime: str,
+    actor: str,
+    source: str,
+    db_path: Path,
+    ovsa_dir: Path,
+    launcher: Path,
+    dry_run: bool = False,
+) -> list[Path]:
+    """Write standard workspace MCP config + rule file for an `agy` or `codex` instance."""
+    written: list[Path] = []
+    is_mike = source == "voice" or actor in ("mike", "homeagent")
+    rule_text = MIKE_RULE_MD if is_mike else MEMBER_RULE_MD
+    mcp_args = ["--actor", actor, "--source", source, "--db", str(db_path), "--ovsa-dir", str(ovsa_dir)]
+
+    if runtime == "agy":
+        agents_dir = workspace / ".agents"
+        mcp_file = agents_dir / "mcp_config.json"
+        rule_file = agents_dir / "rules" / "home-agent.md"
+        existing: dict[str, Any] = {}
+        if mcp_file.is_file():
+            existing = json.loads(mcp_file.read_text(encoding="utf-8"))
+        snippet = build_mcp_config_snippet(
+            launcher=launcher,
+            actor=actor,
+            source=source,
+            db_path=db_path,
+            ovsa_dir=ovsa_dir,
+        )
+        merged_servers = {**(existing.get("mcpServers") or {}), **snippet["mcpServers"]}
+        merged = {**existing, "mcpServers": merged_servers}
+        if not dry_run:
+            rule_file.parent.mkdir(parents=True, exist_ok=True)
+            mcp_file.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            rule_file.write_text(rule_text, encoding="utf-8")
+        written.extend([mcp_file, rule_file])
+    elif runtime == "codex":
+        codex_dir = workspace / ".codex"
+        toml_file = codex_dir / "config.toml"
+        agents_md = workspace / "AGENTS.md"
+        updated_toml = _upsert_codex_toml(toml_file, launcher, mcp_args)
+        if not dry_run:
+            codex_dir.mkdir(parents=True, exist_ok=True)
+            toml_file.write_text(updated_toml, encoding="utf-8")
+            if not agents_md.is_file() or "home_agent MCP" not in agents_md.read_text(encoding="utf-8"):
+                prev = agents_md.read_text(encoding="utf-8") if agents_md.is_file() else ""
+                sep = "\n\n" if prev.strip() else ""
+                agents_md.write_text(prev + sep + rule_text, encoding="utf-8")
+        written.extend([toml_file, agents_md])
+    else:
+        raise ValueError(f"暂不支持自动写入 runtime={runtime}，请使用 --print-config 手动配置")
+
+    return written
+
+
+def setup_mike_instance(
+    *,
+    ovsa_dir: Path,
+    db_path: Path,
+    socket_path: Path,
+    repo_root: Path,
+    instance_id: str = "homeagent",
+    display_name: str = "麦克",
+    runtime: str | None = None,
+    model: str | None = None,
+    port: int = 3740,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Register or update standard `ovsa` instance `homeagent` with `home-voice` + `home-mcp`."""
+    cfg_file = ovsa_dir / "config.json"
+    if not cfg_file.is_file():
+        raise FileNotFoundError(f"找不到 ovsa 配置文件: {cfg_file}")
+    cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    agents: list[dict[str, Any]] = list(cfg.get("agents") or [])
+    existing_entry = next((a for a in agents if a.get("id") == instance_id), None)
+    runtime, qualified_model = _resolve_mike_route(existing_entry, runtime, model)
+
+    data_dir = ovsa_dir / "data" / instance_id
+    workspace = ovsa_dir / "workspaces" / instance_id
+    soul_file = ovsa_dir / "souls" / f"{instance_id}.md"
+    ov_conf = data_dir / "ov.conf"
+
+    connector_cmd = repo_root / "scripts" / "home-voice-connector.sh"
+    prompt_file = repo_root / "docs" / "home-voice-prompt.md"
+    mcp_launcher = repo_root / "scripts" / "home-mcp.sh"
+
+    # Reuse existing local OV connection config from ov-connection.json if present
+    ov_conn_file = ovsa_dir / "ov-connection.json"
+    ov_conf_content = (
+        ov_conn_file.read_text(encoding="utf-8")
+        if ov_conn_file.is_file()
+        else json.dumps({"url": "http://127.0.0.1:1933", "account": "default", "user": "default"}, indent=2) + "\n"
+    )
+
+    used_ports = {a.get("port") for a in agents if a.get("id") != instance_id and isinstance(a.get("port"), int)}
+    chosen_port = existing_entry["port"] if (existing_entry and isinstance(existing_entry.get("port"), int)) else port
+    while chosen_port in used_ports:
+        chosen_port += 1
+
+    entry: dict[str, Any] = {
+        **(existing_entry or {}),
+        "id": instance_id,
+        "displayName": display_name,
+        "channel": "home-voice",
+        "connectors": ["home-voice"],
+        "externalConnectors": [
+            {
+                "id": "home-voice",
+                "command": str(connector_cmd),
+                "args": ["--socket", str(socket_path)],
+                "prompt": str(prompt_file),
+            }
+        ],
+        "dataDir": str(data_dir),
+        "workspace": str(workspace),
+        "soulUri": str(soul_file),
+        "ovConfig": str(ov_conf),
+        "ovAutoRecall": True,
+        "primaryRuntime": runtime,
+        "model": qualified_model,
+        "port": chosen_port,
+        "groupAddressedOnly": False,
+        "scheduler": "workers",
+        "privacyConsent": (existing_entry or {}).get(
+            "privacyConsent",
+            {"acceptedAt": "2026-12-27T00:00:00.000Z", "capabilities": [], "version": 1},
+        ),
+    }
+
+    if existing_entry is not None:
+        agents = [entry if a.get("id") == instance_id else a for a in agents]
+    else:
+        agents.append(entry)
+    cfg["agents"] = agents
+
+    mounted_paths = mount_instance(
+        workspace=workspace,
+        runtime=runtime,
+        actor="mike",
+        source="voice",
+        db_path=db_path,
+        ovsa_dir=ovsa_dir,
+        launcher=mcp_launcher,
+        dry_run=dry_run,
+    )
+
+    if not dry_run:
+        data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
+        soul_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not ov_conf.is_file():
+            ov_conf.write_text(ov_conf_content, encoding="utf-8")
+            os.chmod(ov_conf, 0o600)
+        if not soul_file.is_file():
+            soul_file.write_text(MIKE_SOUL_MD, encoding="utf-8")
+        backup = ovsa_dir / "config.json.homeagent.bak"
+        backup.write_text(cfg_file.read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(backup, 0o600)
+        cfg_file.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(cfg_file, 0o600)
+
+    return {
+        "instance_id": instance_id,
+        "runtime": runtime,
+        "model": qualified_model,
+        "port": chosen_port,
+        "socket": str(socket_path),
+        "workspace": str(workspace),
+        "soul": str(soul_file),
+        "mounted": [str(p) for p in mounted_paths],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Configure home-mcp on standard ovsa instances and manage members")
+    parser.add_argument("--db", default=os.environ.get("HOME_AGENT_DB", str(DEFAULT_DB_PATH)))
+    parser.add_argument("--ovsa-dir", default=os.environ.get("HOME_AGENT_OVSA_DIR", str(DEFAULT_OVSA_DIR)))
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_mount = sub.add_parser("mount", help="Mount home-mcp onto an existing ovsa instance")
+    p_mount.add_argument("instance", help="ovsa instance id (e.g. alice, bob, homeagent)")
+    p_mount.add_argument("--actor", help="Actor id (defaults to instance id)")
+    p_mount.add_argument("--source", choices=["voice", "weixin", "admin"], help="Override source")
+    p_mount.add_argument("--runtime", choices=MCP_RUNTIMES, help="指定挂载目标。实例不存在或无法判断运行时时必填，不切换模型")
+    p_mount.add_argument("--workspace", help="Override workspace directory")
+    p_mount.add_argument("--dry-run", action="store_true")
+
+    p_member = sub.add_parser("upsert-member", help="Add or update a household member")
+    p_member.add_argument("--id", required=True)
+    p_member.add_argument("--name", required=True)
+    p_member.add_argument("--role", default="adult", choices=["parent", "adult", "child"])
+    p_member.add_argument("--aliases", default="", help="Comma-separated aliases")
+    p_member.add_argument("--instance-id", default=None)
+    p_member.add_argument("--voice-id", default=None)
+    p_member.add_argument("--notes", default="")
+
+    p_mike = sub.add_parser(
+        "setup-mike",
+        help="注册或更新麦克实例及其 home-voice 和 home-mcp",
+        description="新建时请同时指定 --runtime 和 --model。更新时优先沿用麦克的实时选择，离线时沿用已保存的配置。",
+    )
+    p_mike.add_argument("--id", default="homeagent")
+    p_mike.add_argument("--name", default="麦克")
+    p_mike.add_argument("--runtime", choices=MCP_RUNTIMES, help="切换运行时需要同时指定 --model")
+    p_mike.add_argument("--model", help="目标运行时的模型 ID，可带匹配的运行时前缀")
+    p_mike.add_argument("--port", type=int, default=3740)
+    p_mike.add_argument("--socket", default=os.environ.get("HOME_VOICE_SOCKET", str(DEFAULT_SOCKET_PATH)))
+    p_mike.add_argument("--dry-run", action="store_true", help="预览运行时、模型和挂载位置，不写入文件")
+
+    sub.add_parser("status", help="Show members, facts counts, and ovsa instances")
+
+    args = parser.parse_args(argv)
+    db_path = Path(args.db).expanduser()
+    ovsa_dir = Path(args.ovsa_dir).expanduser()
+    repo_root = Path(__file__).resolve().parents[2]
+    launcher = repo_root / "scripts" / "home-mcp.sh"
+
+    if args.cmd == "setup-mike":
+        try:
+            info = setup_mike_instance(
+                ovsa_dir=ovsa_dir,
+                db_path=db_path,
+                socket_path=Path(args.socket).expanduser(),
+                repo_root=repo_root,
+                instance_id=args.id,
+                display_name=args.name,
+                runtime=args.runtime,
+                model=args.model,
+                port=args.port,
+                dry_run=args.dry_run,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            p_mike.error(str(exc))
+        prefix = "[dry-run] 将注册标准麦克实例" if args.dry_run else "已注册标准麦克实例"
+        print(f"{prefix}：\n{json.dumps(info, ensure_ascii=False, indent=2)}")
+        if not args.dry_run:
+            print(f"新建实例运行 `ovsa start {args.id}`，已运行的实例用 `ovsa restart {args.id} --wait` 加载更新。")
+        return 0
+
+    if args.cmd == "mount":
+        agent = read_ovsa_agents(ovsa_dir).get(args.instance, {})
+        workspace = Path(args.workspace).expanduser() if args.workspace else (
+            Path(agent["workspace"]) if agent and agent.get("workspace") else ovsa_dir / "workspaces" / args.instance
+        )
+        voice = args.instance == "homeagent" or agent.get("channel") == "home-voice"
+        runtime = args.runtime
+        if not runtime:
+            runtime = mike_router(agent)["runtime"] if voice else agent.get("primaryRuntime")
+            runtime = runtime or _runtime_from_selector(agent.get("model") or "")
+        if runtime not in MCP_RUNTIMES:
+            p_mount.error("无法确定挂载目标，请指定 --runtime codex 或 --runtime agy")
+        actor = args.actor or ("mike" if voice else args.instance)
+        source = args.source or ("voice" if voice else "weixin")
+        paths = mount_instance(
+            workspace=workspace,
+            runtime=runtime,
+            actor=actor,
+            source=source,
+            db_path=db_path,
+            ovsa_dir=ovsa_dir,
+            launcher=launcher,
+            dry_run=args.dry_run,
+        )
+        prefix = "[dry-run] 将写入" if args.dry_run else "已挂载 home-mcp"
+        print(f"{prefix}（实例={args.instance}，runtime={runtime}，actor={actor}）：")
+        for p in paths:
+            print(f"  - {p}")
+        if not args.dry_run:
+            print(f"提示：运行 `ovsa restart {args.instance} --wait` 使新挂载的 MCP 工具生效。")
+        return 0
+
+    store = HouseholdStore(db_path)
+    if args.cmd == "upsert-member":
+        aliases = [a.strip() for a in args.aliases.replace("，", ",").split(",") if a.strip()]
+        member = store.upsert_member(
+            args.id,
+            args.name,
+            role=args.role,
+            aliases=aliases,
+            instance_id=args.instance_id,
+            voice_id=args.voice_id,
+            notes=args.notes,
+        )
+        print(json.dumps(member, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "status":
+        agents = read_ovsa_agents(ovsa_dir)
+        summary = {
+            "db": str(db_path),
+            "state": store.get_state(),
+            "members": store.list_members(),
+            "counts": {
+                "items": len(store.find_item_locations()),
+                "active_schedules": len(store.list_schedules(status="active")),
+                "lists": {k: len(v) for k, v in store.get_lists().items()},
+                "recent_relays": len(store.list_recent_relays(limit=20)),
+            },
+            "ovsa_instances": {
+                aid: {
+                    "displayName": a.get("displayName"),
+                    "runtime": a.get("primaryRuntime"),
+                    "workspace": a.get("workspace"),
+                    "home_mcp_mounted": (
+                        (Path(a["workspace"]) / ".agents" / "mcp_config.json").is_file()
+                        or (Path(a["workspace"]) / ".codex" / "config.toml").is_file()
+                    ) if a.get("workspace") else False,
+                }
+                for aid, a in agents.items()
+            },
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
