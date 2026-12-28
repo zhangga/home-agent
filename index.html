@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#fffbf2">
+  <title>一个周末，用 OpenViking 把旧音箱改造成有记忆的 AI 管家｜小哈 Home Agent</title>
+  <meta name="description" content="一台闲置音箱、一个麦克风和家里的 Mac。在家喊一声小哈，出门发条微信，家庭助手帮全家记事、传话、提醒。听听 18 秒客厅实录。">
+  <link rel="canonical" href="https://zhangga.github.io/home-agent/">
+  <meta property="og:type" content="article">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:site_name" content="Home Agent · 小哈">
+  <meta property="og:title" content="一个周末，用 OpenViking 把旧音箱改造成有记忆的 AI 管家">
+  <meta property="og:description" content="在家喊一声小哈，出门发条微信。看看它怎么记住跳绳放在哪儿，再听听真实的客厅问答。">
+  <meta property="og:url" content="https://zhangga.github.io/home-agent/">
+  <meta property="og:image" content="https://zhangga.github.io/home-agent/assets/share.jpg">
+  <meta property="og:image:alt" content="阳光下的水豚小音箱和麦克风，身后是一起读书的母子">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="800">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="assets/house.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+</head>
+<body id="top">
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="gh" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 1a11.2 11.2 0 0 0-3.54 21.83c.56.1.77-.24.77-.54v-2.15c-3.13.68-3.79-1.33-3.79-1.33-.51-1.29-1.25-1.63-1.25-1.63-1.02-.7.08-.69.08-.69 1.13.08 1.72 1.16 1.72 1.16 1 1.72 2.64 1.22 3.28.93.1-.73.39-1.22.72-1.5-2.49-.29-5.11-1.25-5.11-5.55 0-1.23.44-2.23 1.16-3.02-.12-.28-.5-1.43.11-2.98 0 0 .95-.3 3.09 1.15a10.7 10.7 0 0 1 5.63 0c2.14-1.45 3.08-1.15 3.08-1.15.61 1.55.23 2.7.11 2.98.72.79 1.15 1.79 1.15 3.02 0 4.31-2.62 5.26-5.13 5.54.41.35.77 1.04.77 2.1v3.12c0 .3.2.65.78.54A11.2 11.2 0 0 0 12 1Z"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M7 4 20 12 7 20Z" fill="currentColor" stroke-linejoin="round"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></symbol>
+    <symbol id="x-glyph" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+    <symbol id="waves" viewBox="0 0 24 24"><path d="M2 10v4m5-9v14m5-17v20m5-17v14m5-9v4"/></symbol>
+    <symbol id="up" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+  </svg>
+  <a class="skip" href="#main">跳到正文</a>
+  <header class="site-head">
+    <div class="wrap bar">
+      <a class="brand" href="#top"><img src="assets/house.svg" alt="" width="38" height="38">Home Agent</a>
+      <nav id="menu" aria-label="页面导航">
+        <a href="#story">认识小哈</a>
+        <a href="#day">日常场景</a>
+        <a href="#privacy">隐私与安全</a>
+        <a href="#setup">搭建指南</a>
+        <a href="#design">架构与实现</a>
+        <a href="#future">未来规划</a>
+      </nav>
+      <a class="repo" href="https://github.com/zhangga/home-agent" target="_blank" rel="noopener noreferrer">
+        <svg aria-hidden="true"><use href="#gh"/></svg>GitHub<svg class="ext" aria-hidden="true"><use href="#arrow"/></svg>
+      </a>
+      <button class="menu-button" type="button" aria-expanded="false" aria-controls="menu" aria-label="打开导航" hidden>
+        <span></span><span></span>
+      </button>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" aria-labelledby="title">
+      <div class="hero-art">
+        <img fetchpriority="high" src="assets/speaker.webp" srcset="assets/speaker-800.webp 800w, assets/speaker.webp 1536w" sizes="(max-width: 760px) 100vw, 65vw" alt="插画，阳光照进客厅，桌上的水豚小音箱和圆形麦克风陪着一家人读书" width="1536" height="1024">
+      </div>
+      <div class="wrap intro">
+        <h1 id="title"><span class="prelude">一个周末，用 OpenViking</span>把旧音箱改造成<br><span class="underlined">有记忆的 AI 管家<svg viewBox="0 0 460 20" preserveAspectRatio="none" aria-hidden="true"><path d="M3 13Q190 -4 450 7C457 8 458 13 448 13Q233 9 5 19C2 19-1 16 3 13Z" fill="#f4b44a"/></svg></span></h1>
+        <p>在家喊一声「小哈」，出门发条微信。<br>开启免唤醒收录，家人随口聊起的事，<br class="narrow-break">它也能安静地记下来。</p>
+        <div class="hero-actions">
+          <a class="listen" href="#recording" data-audio-button>
+            <svg class="state" aria-hidden="true"><use href="#play"/></svg>
+            <span data-action>听听客厅实录</span><span class="listen-duration">18 秒</span>
+          </a>
+          <a class="journey" href="#day">小哈的一天 <span aria-hidden="true">↓</span></a>
+        </div>
+        <div class="mini-progress" hidden>
+          <input type="range" min="0" max="18.47" value="0" step="0.05" aria-label="实录进度" data-seek>
+          <span data-time>0:00</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="story" class="wrap origin">
+      <div class="photo">
+        <a href="assets/hardware.webp" data-zoom class="visual" aria-label="放大实拍图">
+          <img src="assets/hardware.webp" loading="lazy" width="1440" height="1920" alt="我家的奶白色复古小音箱，转盘上坐着水豚，旁边是带环形灯的黑色麦克风阵列">
+        </a>
+        <p>我家的小哈 <span>·</span> 音箱和麦克风实拍</p>
+      </div>
+      <div class="story-copy">
+        <h2>为什么是音箱和微信？</h2>
+        <p>周三，我在淘宝下单买了个麦克风。到了周末，我翻出家里闲置的音箱，连上书房的 Mac，用 <strong>OpenViking</strong> 搭了个家庭助手 Home Agent，给它取名叫<strong>「小哈」</strong>。</p>
+        <p>其实，之前我也搭过一版，用飞书作为入口。我自己用着挺顺手，可家里人平时很少打开飞书，尤其是家里的老人。折腾了一圈，最后也没用上几次。</p>
+        <p>这次，我决定顺着家里人的生活习惯来。<strong>手机上，用大家每天都在用的微信。客厅里，放一个不打扰日常生活的麦克风。</strong></p>
+        <aside class="cost">
+          <h3>我这套只额外花了 439 元</h3>
+          <p>这笔钱买了个麦克风（ReSpeaker XVF3800 + XIAO ESP32-S3）。音箱是家里闲置的，Mac 用的是书房那台，AI 账号也是自己平时就在按月订阅的。</p>
+          <p>手头有 Mac 和适用的 AI 订阅账号，用电脑自带的麦克风和扬声器就能零额外成本体验。</p>
+        </aside>
+      </div>
+    </section>
+
+    <section id="memory" class="memory wrap">
+      <div class="center">
+        <h2>不用喊「小哈」，<span class="quiet-line">也不用说「帮我记一下」</span></h2>
+        <p>开启免唤醒收录后，小哈会从家人的日常聊天中自动提取、整理有用的信息，全程不插话。</p>
+      </div>
+      <figure>
+        <a class="visual comic" data-zoom href="assets/quiet.webp" aria-label="放大查看小哈记住跳绳位置的双格漫画">
+          <span><img width="1672" height="942" loading="lazy" src="assets/quiet.webp" alt="前一晚，妈妈随口说跳绳放在玄关柜第二个抽屉里，小哈安静地记下位置。第二天早上，孩子问跳绳在哪儿，小哈答对了。"></span>
+          <span aria-hidden="true"><img width="1672" height="942" loading="lazy" src="assets/quiet.webp" alt=""></span>
+        </a>
+        <figcaption>场景示意。自动收录默认关闭，访客模式下暂停。记录可查看、撤回。</figcaption>
+      </figure>
+    </section>
+
+    <section class="day" id="day">
+      <div class="wrap day-grid">
+        <div class="day-intro">
+          <h2>小哈能帮家里做什么？</h2>
+          <p>早上，音箱播报今天的安排。睡前，小哈把明天要准备的事发到我微信上。<strong>有事主动提醒，没事就不打扰。</strong></p>
+          <nav class="timeline" aria-label="跳到小哈一天里的不同场景">
+            <a href="#morning"><time>07:40</time>出门前，提醒带跳绳和雨伞</a>
+            <a href="#arrive"><time>16:30</time>孩子报平安，妈妈收到微信</a>
+            <a href="#reply"><time>16:31</time>妈妈回微信，客厅音箱传话</a>
+            <a href="#shopping"><time>18:00</time>奶奶加两盒奶，爸爸在超市查清单</a>
+            <a href="#bedtime"><time>21:00</time>睡前，把明天的安排发给家长</a>
+          </nav>
+        </div>
+        <figure>
+          <div class="scene-strip">
+            <span id="morning"></span><span id="arrive"></span><span id="reply"></span><span id="shopping"></span><span id="bedtime"></span>
+            <a class="visual" data-zoom href="assets/day.webp" aria-label="放大小哈在家的一天">
+              <img width="886" height="1776" loading="lazy" src="assets/day.webp" alt="上学前音箱播报天气和课程，放学后孩子和妈妈通过音箱和微信互相传话，傍晚奶奶添加牛奶、爸爸查看购物单，睡前家长收到明天要带水彩笔和放学时间的提醒。">
+            </a>
+          </div>
+          <figcaption>小哈在家的一天 · 场景示意</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="recording" class="wrap recording">
+      <div class="record-text">
+        <h2>一条微信，<wbr>一份寒假安排</h2>
+        <p>微信发<strong>文字、图片、语音或文件</strong>都行，课表拍照就能导入。我把寒假通知转给小哈，它就理清了考试和接送时间，还更新了爸爸的家长会提醒。</p>
+        <p>这周五是元旦，学校放假。小哈还提醒我，<strong>课表上下午 5 点有英语课</strong>。</p>
+      </div>
+      <div class="player">
+        <div class="kicker"><svg aria-hidden="true"><use href="#waves"/></svg> 客厅实录<span>18 秒 · 姓名已替换</span></div>
+        <h3>「小哈，这周五有课吗？」</h3>
+        <audio id="demo" controls preload="none" aria-label="小哈回答这周五是否有课">
+          <source src="assets/friday.m4a" type="audio/mp4">
+          <source src="assets/friday.mp3" type="audio/mpeg">
+          <a href="assets/friday.mp3">打开 MP3 录音</a>
+        </audio>
+        <div class="controls" hidden>
+          <button type="button" data-audio-button aria-label="播放实录"><svg class="state" aria-hidden="true"><use href="#play"/></svg></button>
+          <div class="track">
+            <div class="samples" aria-hidden="true"></div>
+            <input type="range" aria-label="客厅实录进度" data-seek min="0" max="18.47" step=".05" value="0">
+          </div>
+          <span data-time>0:00</span>
+        </div>
+        <p class="audio-error" hidden>无法播放？<a href="assets/friday.mp3">用浏览器打开录音</a></p>
+        <details class="transcript">
+          <summary>查看对话摘要</summary>
+          <p><b>我</b>　小哈，这周五有课吗？</p>
+          <p><b>小哈</b>　稍等一下啊。</p>
+          <p><b>小哈</b>　这周五是一月一日，元旦放假，小宇不用去学校。课表上下午五点还有英语课。</p>
+        </details>
+      </div>
+    </section>
+
+    <section id="privacy" class="wrap privacy split">
+      <h2>隐私与安全</h2>
+      <div class="questions">
+        <details>
+          <summary>会保存录音吗？</summary>
+          <p>Mac 在本地转写，不保存客厅原始录音。文字记录可能保留。上面的演示录音已替换姓名。</p>
+        </details>
+        <details>
+          <summary>哪些信息会上云？</summary>
+          <p>使用云端模型时，提问和相关家庭信息会发给模型。开启免唤醒收录后，还包括日常对话的转写、成员资料和物品位置。</p>
+        </details>
+        <details>
+          <summary>微信私聊会共享吗？</summary>
+          <p>普通私聊不会自动分享，家庭清单则全家可查。</p>
+        </details>
+        <details>
+          <summary>家里来客人怎么办？</summary>
+          <p>访客模式会暂停自动收录和私事播报。声纹识别不能代替权限控制。要彻底停止外接麦克风收音，可以断开它的电源。</p>
+        </details>
+      </div>
+    </section>
+
+    <section id="setup" class="setup">
+      <div class="wrap split">
+        <div>
+          <h2>我也能搭一套吗？</h2>
+          <p>可以。先用手头的 MacBook 试试，不用急着买设备。目前安装需要用到命令行。</p>
+          <a class="source-link" href="https://github.com/zhangga/home-agent" target="_blank" rel="noopener noreferrer"><svg aria-hidden="true"><use href="#gh"/></svg>GitHub 项目地址<svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        </div>
+        <ol class="steps">
+          <li><h3>先试语音</h3><p>安装 Home Agent 和 SuperAgent，配好问答模型，用电脑自带的麦克风和扬声器试聊。</p></li>
+          <li><h3>接入微信</h3><p>关联家人的个人助手，扫码登录后发一条微信。只用音箱的家人无需绑定。</p></li>
+          <li><h3>放进客厅</h3><p>让 Mac 保持运行。麦克风阵列连上家里的 Wi-Fi，再用 3.5 mm 音频线接到旧音箱的 AUX 输入口。</p></li>
+        </ol>
+      </div>
+    </section>
+    <section id="design" class="wrap design">
+      <div class="split">
+        <div>
+          <h2>小哈的架构与实现</h2>
+          <p><strong>音箱和微信共用一张购物清单。</strong>牛奶买完就能勾掉，<strong>OpenViking</strong> 还记得家里爱喝低脂奶。</p>
+          <p>客厅语音在 Mac 上转成文字，和微信消息分别交给对应的 SuperAgent 助手。家庭清单、日程和物品位置由 home-mcp 读写，家人的习惯和偏好由 OpenViking 记住。</p>
+        </div>
+        <a data-zoom class="visual" href="assets/architecture.webp" aria-label="放大简版架构图">
+          <img width="1196" height="1316" loading="lazy" src="assets/architecture.webp" alt="小哈的工作原理。客厅语音和微信分别接入，SuperAgent 理解并整理信息，家庭记录保存在本机 SQLite，长期记忆交给 OpenViking。">
+        </a>
+      </div>
+      <details id="technical">
+        <summary>技术细节与完整架构图</summary>
+        <p>我用的麦克风是 ReSpeaker XVF3800 + XIAO ESP32-S3。</p>
+        <a class="visual" data-zoom href="assets/technical.jpg" aria-label="放大技术架构图">
+          <img src="assets/technical.jpg" width="2400" height="1540" loading="lazy" alt="技术架构详图。客厅与个人微信的独立助手通过统一的 home-mcp 服务，共用家庭事实库、提醒调度与传话功能。">
+        </a>
+        <p class="guides"><a href="https://github.com/zhangga/home-agent/blob/main/docs/wifi-playback.md">接线与配对指南</a><a href="https://github.com/zhangga/home-agent/blob/main/docs/design.md">完整架构设计</a></p>
+      </details>
+    </section>
+
+    <section id="future" class="future">
+      <div class="wrap split">
+        <div>
+          <h2>未来规划</h2>
+          <p>接下来，我想通过 MCP 和 Skill 给小哈接入更多设备和服务。图里的五个场景都还在计划中。</p>
+          <ul class="plans">
+            <li><b>家庭看板</b>抬头看课表和日程</li>
+            <li><b>睡前故事</b>接着昨晚的故事讲</li>
+            <li><b>智能家居</b>关灯、拉窗帘、调空调</li>
+            <li><b>音乐与陪伴</b>放音乐、白噪音和睡前故事</li>
+            <li><b>车家联动</b>查电量，提前开空调</li>
+          </ul>
+        </div>
+        <a class="visual" data-zoom href="assets/future.webp" aria-label="放大未来规划图">
+          <img width="1122" height="1402" loading="lazy" alt="未来规划示意图。楼上的看板和睡前故事、客厅的智能家居和音乐，以及车库的车家联动。" src="assets/future.webp">
+        </a>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <a class="brand" href="#top"><img src="assets/house.svg" alt="" width="30" height="30">Home Agent</a>
+      <a href="https://github.com/zhangga/home-agent">GitHub</a>
+      <a href="#top">回到顶部 <svg aria-hidden="true"><use href="#up"/></svg></a>
+    </div>
+  </footer>
+  <dialog id="viewer" aria-label="查看大图">
+    <div class="toolbar">
+      <button type="button" id="fit" aria-label="切换图片尺寸">放大</button>
+      <a id="full" href="assets/quiet.webp" target="_blank" rel="noopener">原图</a>
+      <button type="button" id="close" aria-label="关闭大图" autofocus><svg aria-hidden="true"><use href="#x-glyph"/></svg></button>
+    </div>
+    <div class="pan" tabindex="0" aria-label="图片区域，放大后可滚动查看"><img alt=""></div>
+  </dialog>
+</body>
+</html>
