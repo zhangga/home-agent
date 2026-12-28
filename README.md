@@ -1,5 +1,7 @@
 # Home Agent · 麦克
 
+**[查看产品介绍，试听 18 秒客厅实录](https://zhangga.github.io/home-agent/)**
+
 **[架构设计与验收条件](docs/design.md)是本项目唯一的设计依据。**
 
 Home Agent 是家庭内部使用的语音与微信协同助理，坚持**体验优先、标准实例、零正则**原则：
