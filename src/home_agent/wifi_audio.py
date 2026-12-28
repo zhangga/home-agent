@@ -80,6 +80,13 @@ class PairedLink:
         packet = self.cipher.seal(kind, self.session + payload)
         sock.sendto(packet, self.peer)
 
+    def _try_send(self, sock, kind, payload) -> bool:
+        try:
+            self._send(sock, kind, payload)
+            return True
+        except OSError:
+            return False
+
     def receive(self, sock, packet, addr, now) -> bytes | None:
         message = self.cipher.open(packet)
         if message is None:
@@ -97,7 +104,7 @@ class PairedLink:
                     self.peer, self.opened = addr, now
                     self.seq = None
                     self.finished = self.missing = 0
-                self._send(sock, OPEN, b"")
+                self._try_send(sock, OPEN, b"")
                 return None
             if (kind != MIC or addr != self.peer or body[:24] != self.session or len(body) != 1332
                     or body[32:39] != b"HAAU\x01\x02\x10"):
@@ -111,8 +118,7 @@ class PairedLink:
                 return None
             self.finished, self.missing = struct.unpack_from("<II", body, 24)
             self.seq, self.last_rx, self.uptime = seq, now, uptime
-            if now - self.last_ping >= 0.15:
-                self._send(sock, PING, struct.pack("<I", uptime))
+            if now - self.last_ping >= 0.15 and self._try_send(sock, PING, struct.pack("<I", uptime)):
                 self.last_ping = now
             return body[32:]
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import socket
 import struct
 import time
@@ -107,21 +108,31 @@ class UdpAudioReceiver:
         deadline = time.monotonic() + self.timeout_s
         session = None
         while True:
+            sock = self.sock
+            if sock is None:
+                return
             try:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError
-                self.sock.settimeout(remaining)
-                data, addr = self.sock.recvfrom(4096)
+                sock.settimeout(remaining)
+                data, addr = sock.recvfrom(4096)
             except TimeoutError:
                 yield None
                 deadline = time.monotonic() + self.timeout_s
+                continue
+            except OSError as exc:
+                if self.sock is None or exc.errno in (errno.EBADF, errno.ENOTSOCK):
+                    return
+                yield None
+                deadline = time.monotonic() + self.timeout_s
+                time.sleep(0.05)
                 continue
 
             now = time.monotonic()
             if self.link:
                 previous = self.link.seq
-                data = self.link.receive(self.sock, data, addr, now)
+                data = self.link.receive(sock, data, addr, now)
                 if data is None:
                     if previous is not None and self.link.seq is None:
                         yield None

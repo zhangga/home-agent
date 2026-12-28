@@ -1,5 +1,6 @@
 """Wi-Fi provisioning and authenticated UDP sessions, without hardware or live keys."""
 
+import errno
 import os
 import secrets
 import stat
@@ -11,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from home_agent.udp_audio import UdpAudioReceiver
 from home_agent.wifi_audio import (
     HELLO, MIC, OPEN, PING, PLAY, STOP, Cipher, PairedLink, create_pair, load_pair,
 )
@@ -166,3 +168,44 @@ class LinkTests(unittest.TestCase):
         with patch("home_agent.wifi_audio.time.monotonic", return_value=11.04):
             with self.assertRaises(ConnectionError):
                 self.link.send(self.sock, old, STOP, b"old")
+
+    def test_transient_sendto_oserror_does_not_abort_receive_or_skip_ping_retry(self):
+        challenge = os.urandom(12)
+        self.sock.sendto.side_effect = OSError(errno.EHOSTUNREACH, "No route to host")
+        self.assertIsNone(self.receive(self.device.seal(HELLO, challenge), 10.0))
+
+        # Once the route recovers, the retry completes the handshake cleanly.
+        self.sock.sendto.side_effect = None
+        session = self.hello(10.2, challenge=challenge)
+
+        # Transient ENOBUFS during PING must neither crash receive() nor advance last_ping.
+        self.sock.sendto.side_effect = OSError(errno.ENOBUFS, "No buffer space available")
+        pkt1, frame1 = self.mic(session, 1, uptime=1000)
+        self.assertEqual(self.receive(pkt1, 10.25), frame1)
+        self.assertEqual(self.link.last_ping, 0.0)
+
+        # Next audio frame immediately retries PING once sendto recovers.
+        self.sock.sendto.side_effect = None
+        self.sock.reset_mock()
+        pkt2, frame2 = self.mic(session, 2, uptime=1020)
+        self.assertEqual(self.receive(pkt2, 10.27), frame2)
+        self.sock.sendto.assert_called_once()
+        self.assertEqual(self.link.last_ping, 10.27)
+
+    def test_udp_receiver_survives_transient_recvfrom_oserror_and_exits_on_ebadf(self):
+        rx = UdpAudioReceiver(pair_key=None)
+        rx.link = None
+        raw = struct.pack("<4sBBBBIII", b"HAAU", 1, 2, 16, 3, 7, 16000, 1000) + bytes(1280)
+        sock = Mock()
+        sock.recvfrom.side_effect = [
+            OSError(errno.ENETDOWN, "Network is down"),
+            (raw, ("192.0.2.17", 12346)),
+            OSError(errno.EBADF, "Bad file descriptor"),
+        ]
+        rx.sock = sock
+        with patch("home_agent.udp_audio.time.sleep"):
+            frames = list(rx.frames())
+        self.assertEqual(len(frames), 2)
+        self.assertIsNone(frames[0])
+        self.assertIsNotNone(frames[1])
+        self.assertEqual(frames[1].seq, 7)

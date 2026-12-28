@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import queue
+import sys
 import threading
 import time
 from typing import Callable, Iterator
@@ -262,24 +264,51 @@ class AudioInputMux:
         self._enqueue(None)
 
     def _pump_array(self) -> None:
+        last_err_log = 0.0
         try:
-            for frame in self._array_rx.frames():
-                if self._stop.is_set():
+            while not self._stop.is_set():
+                try:
+                    for frame in self._array_rx.frames():
+                        if self._stop.is_set():
+                            return
+                        if frame is not None:
+                            with self._lock:
+                                self._last_array_frame = frame.received_at
+                        if self._on_array_frame is not None:
+                            try:
+                                self._on_array_frame(frame)
+                            except Exception:
+                                pass
+                        with self._lock:
+                            forward = self._source == "array"
+                        if forward:
+                            self._enqueue(frame)
                     return
-                if frame is not None:
+                except (OSError, RuntimeError, AttributeError) as exc:
+                    if self._stop.is_set():
+                        return
+                    if isinstance(exc, OSError) and exc.errno in (errno.EBADF, errno.ENOTSOCK):
+                        return
+                    if hasattr(self._array_rx, "sock") and getattr(self._array_rx, "sock") is None:
+                        return
+                    now = time.monotonic()
+                    if now - last_err_log >= 10.0:
+                        print(
+                            f"[AUDIO] Array receiver transient error ({type(exc).__name__}: {exc}), retrying...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        last_err_log = now
+                    if self._on_array_frame is not None:
+                        try:
+                            self._on_array_frame(None)
+                        except Exception:
+                            pass
                     with self._lock:
-                        self._last_array_frame = frame.received_at
-                if self._on_array_frame is not None:
-                    try:
-                        self._on_array_frame(frame)
-                    except Exception:
-                        pass
-                with self._lock:
-                    forward = self._source == "array"
-                if forward:
-                    self._enqueue(frame)
-        except (OSError, RuntimeError, AttributeError):
-            pass
+                        if self._source == "array":
+                            self._enqueue(None)
+                    if self._stop.wait(0.2):
+                        return
         finally:
             if not self._stop.is_set():
                 with self._lock:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import threading
 import time
 import unittest
@@ -179,6 +180,45 @@ class LocalAudioTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "麦克风权限"):
                 mux.switch("mac")
             self.assertEqual(mux.source, "array")
+        finally:
+            mux.close()
+
+    def test_input_mux_recovers_after_transient_oserror_and_exits_on_ebadf(self):
+        class FlakyArrayRx:
+            def __init__(self):
+                self.stats = StreamStats()
+                self.calls = 0
+
+            def frames(self):
+                self.calls += 1
+                now = time.monotonic()
+                if self.calls == 1:
+                    yield AudioFrame(1, 16000, 2, 4, 20, now, "192.168.1.9",
+                                     np.full((320, 2), 0.05, np.float32))
+                    raise OSError(errno.EHOSTUNREACH, "temporary wifi blip")
+                if self.calls == 2:
+                    yield AudioFrame(2, 16000, 2, 4, 40, now, "192.168.1.9",
+                                     np.full((320, 2), 0.05, np.float32))
+                    raise OSError(errno.EBADF, "socket closed")
+
+        rx = FlakyArrayRx()
+        observed = []
+        mux = AudioInputMux(rx, on_array_frame=observed.append, sd_mod=FakeSoundDevice())
+        it = mux.frames()
+        try:
+            first = next(it)
+            self.assertIsNotNone(first)
+            self.assertEqual(first.seq, 1)
+            gap = next(it)
+            self.assertIsNone(gap)
+            recovered = next(it)
+            while recovered is None:
+                recovered = next(it)
+            self.assertEqual(recovered.seq, 2)
+            # After EBADF, pump thread terminates cleanly without spinning.
+            mux._pump.join(timeout=2.0)
+            self.assertFalse(mux._pump.is_alive())
+            self.assertEqual(rx.calls, 2)
         finally:
             mux.close()
 
