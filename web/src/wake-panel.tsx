@@ -288,6 +288,7 @@ export function WakePanel({
           </div>
         </div>}
         {name && <div className="qa-example">“{name}，把鸡蛋加到买菜清单里”</div>}
+        {name && <p>也可以先叫“{name}”，听到“我在”后，6 秒内开口提问。</p>}
         <p>
           支持自然语言自由问答、任意物品位置、周期提醒、共享清单与 5 秒可取消微信传话。
           {!!wake?.followupSeconds && <> 播完后 {wake.followupSeconds} 秒内全家人可直接接力追问，无需重复叫名字。</>}

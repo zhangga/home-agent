@@ -110,10 +110,17 @@ class WakeTurn:
         with self._lock:
             return self._current is not None
 
-    def waiting(self) -> bool:
+    def waiting(self, *, speech_start_at: float | None = None) -> bool:
         with self._lock:
+            start = self._clock() if speech_start_at is None else speech_start_at
             return (self._current is None and self._deadline is not None
-                    and self._clock() < self._deadline)
+                    and start < self._deadline)
+
+    def acknowledged(self) -> None:
+        """Give the caller the full window after the local acknowledgement finishes."""
+        with self._lock:
+            if self._current is None and self._deadline is not None:
+                self._deadline = self._clock() + self._followup_s
 
     def _prefix_end(self, text: str) -> int:
         """Match only name-length prefixes. Never cache transcripts or rewrite a question."""
@@ -144,7 +151,7 @@ class WakeTurn:
         return WakeRequest(question, member, self._current)
 
     def hear(self, text: str, speaker: str | None = None, *, echo: bool = False,
-             allow_wake: bool = True) -> WakeRequest | None:
+             allow_wake: bool = True, speech_start_at: float | None = None) -> WakeRequest | None:
         """Consume one complete utterance. No text is retained by the gate."""
         if echo:
             return None
@@ -154,13 +161,15 @@ class WakeTurn:
             # The pre-enrollment "家人" fallback is not an identity.
             member = speaker if self._mode == "normal" and speaker in MEMBERS else None
             now = self._clock()
-            if member != self._speaker or (self._deadline is not None and now >= self._deadline):
+            # A question may finish (and reach ASR) well after the user started talking.
+            start = now if self._current is not None or speech_start_at is None else speech_start_at
+            if member != self._speaker or (self._deadline is not None and start >= self._deadline):
                 self._reset()
             text = text.strip()
             if allow_wake and (end := self._prefix_end(text)):
                 self._reset()
                 self._speaker = member
-                text = text[end:].lstrip(" \t\n，。！？：、,.!?:")
+                text = text[end:].lstrip(" \t\n，。！？：、…,.!?:")
                 if not text:
                     self._deadline = now + self._followup_s
                     return None

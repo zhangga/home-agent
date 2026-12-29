@@ -14,13 +14,14 @@ import numpy as np
 
 from home_agent.admin_web import create_app, phone_app
 from home_agent.kokoro_worker import _normalize, _phrases
-from home_agent.room_speech import LOCAL_TRANSITIONS, RoomSpeech, SAMPLE, VOICES
+from home_agent.room_speech import LOCAL_TRANSITIONS, RoomSpeech, SAMPLE, VOICES, WAKE_ACKNOWLEDGEMENT
 from home_agent.usb_voice import USBVoiceError, UnsupportedSpeech, _speed_to_av_rate
 from home_agent.wifi_voice import ResidentPlayer
 
 ORIGIN = "http://127.0.0.1:8765"
 API = "/api/tts"
 PREVIEW = API + "/preview"
+WARMED_PHRASES = (*LOCAL_TRANSITIONS, WAKE_ACKNOWLEDGEMENT)
 B = {"voice": "zm_010", "speed": 1.09}
 SYS_VOICES = (
     dict(id="com.apple.voice.compact.zh-CN.Tingting", label="普通话", name="Tingting", language="zh-CN", speed=1.0),
@@ -72,10 +73,12 @@ class RoomSpeechTests(unittest.TestCase):
         self.assertAlmostEqual(len(output) / 48000, .14, places=3)
         self.fallback.assert_not_called()
 
-    def test_transitions_are_ready_for_array_and_mac_and_follow_voice_settings(self):
+    def test_wake_ack_and_transitions_are_ready_for_array_and_mac_and_follow_voice_settings(self):
+        self.assertEqual(WAKE_ACKNOWLEDGEMENT, "我在。")
+        self.assertNotIn(WAKE_ACKNOWLEDGEMENT, LOCAL_TRANSITIONS)
         self.tts.prepare()
         self.renderer.render.reset_mock()
-        for text in LOCAL_TRANSITIONS:
+        for text in WARMED_PHRASES:
             for rate in (16000, 44100, 48000):
                 samples = self.tts.synthesize(text, rate, lambda: False)
                 self.assertAlmostEqual(len(samples) / rate, .14, places=3)
@@ -87,11 +90,30 @@ class RoomSpeechTests(unittest.TestCase):
         for speed in (1.0, 1.2):
             self.tts.settings(dict(engine="system", voice=SYS_VOICES[0]["id"], speed=speed))
             self.fallback.reset_mock()
-            for text in LOCAL_TRANSITIONS:
+            for text in WARMED_PHRASES:
                 output = self.tts.synthesize(text, 48000, lambda: False)
                 self.assertAlmostEqual(len(output) / 48000, .2)
                 self.assertAlmostEqual(output.mean(), speed / 2, places=3)
             self.fallback.assert_not_called()
+
+    def test_failed_wake_ack_warmup_keeps_transitions_and_allows_retry(self):
+        self.tts.settings(dict(engine="system", voice=SYS_VOICES[0]["id"], speed=1.0))
+
+        def synthesize(text, rate, cancelled, **choice):
+            if text == WAKE_ACKNOWLEDGEMENT:
+                raise USBVoiceError()
+            return np.ones(2400, dtype=np.float32)
+
+        self.fallback.side_effect = synthesize
+        self.tts.prepare()
+        self.fallback.reset_mock()
+        self.fallback.side_effect = None
+        self.fallback.return_value = np.ones(320, dtype=np.float32)
+        for text in LOCAL_TRANSITIONS:
+            self.assertTrue(self.tts.synthesize(text, 16000, lambda: False).any())
+        self.fallback.assert_not_called()
+        self.assertTrue(self.tts.synthesize(WAKE_ACKNOWLEDGEMENT, 16000, lambda: False).any())
+        self.fallback.assert_called_once()
 
     def test_failed_transition_warmup_does_not_block_answers(self):
         self.tts.settings(dict(engine="system", voice=SYS_VOICES[0]["id"], speed=1.0))
@@ -150,7 +172,7 @@ class RoomSpeechTests(unittest.TestCase):
         self.fallback.return_value = np.ones(2400, dtype=np.float32)
         self.tts.prepare()
         self.system_warm.assert_called_once()
-        self.assertEqual([c.args[0] for c in self.fallback.call_args_list], list(LOCAL_TRANSITIONS))
+        self.assertEqual([c.args[0] for c in self.fallback.call_args_list], list(WARMED_PHRASES))
         self.fallback.reset_mock()
         self.assertFalse(self.client.get(API).json()["installed"])
         self.assertEqual(self.client.post(PREVIEW, json=B).status_code, 503)
@@ -284,7 +306,7 @@ class RoomSpeechTests(unittest.TestCase):
         self.tts.prepare()
         self.system_warm.assert_called_once_with(voice=sinji["voice"], speed=1.15)
         self.renderer.render.assert_not_called()
-        self.assertEqual([c.args[0] for c in self.fallback.call_args_list], list(LOCAL_TRANSITIONS))
+        self.assertEqual([c.args[0] for c in self.fallback.call_args_list], list(WARMED_PHRASES))
         self.fallback.reset_mock()
 
         self.tts.synthesize("粤语播报测试", 48000, lambda: False)

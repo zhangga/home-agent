@@ -32,7 +32,8 @@ VOICES = (
 )
 SAMPLE = "地球的天然卫星是月球，也就是我们常说的月亮。"
 LOCAL_TRANSITIONS = ("嗯，我想想。", "好，我看看。", "稍等一下啊。")
-_TRANSITION_RATE = 24000
+WAKE_ACKNOWLEDGEMENT = "我在。"
+_CLIP_RATE = 24000
 
 
 def _valid_speed(value) -> bool:
@@ -79,7 +80,7 @@ class RoomSpeech:
         self._requests = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kokoro")
         self._preview = threading.Lock()
         self._retry_at = 0
-        self._transitions: tuple[dict, dict[str, bytes]] | None = None
+        self._clips: tuple[dict, dict[str, bytes]] | None = None
 
     def installed(self):
         return (self.root.joinpath("deps").is_dir() and self.root.joinpath("config.json").is_file()
@@ -130,8 +131,8 @@ class RoomSpeech:
                 self._retry_at = 0
                 self._stop_kokoro()
         choice = self._choice(sys_voices)
-        if update is not None and self._transitions is not None and self._transitions[0] != choice:
-            self._prepare_transitions(choice)
+        if update is not None and self._clips is not None and self._clips[0] != choice:
+            self._prepare_clips(choice)
         return {
             **choice,
             "voices": VOICES,
@@ -173,7 +174,7 @@ class RoomSpeech:
         except RuntimeError:
             choice = dict(engine="kokoro", voice=VOICES[0]["id"], speed=VOICES[0]["speed"])
         self._prepare_engine(choice)
-        self._prepare_transitions(choice)
+        self._prepare_clips(choice)
 
     def _prepare_engine(self, choice):
         if choice["engine"] == "system":
@@ -190,20 +191,20 @@ class RoomSpeech:
                 print("[tts] warmup failed, using system voice", flush=True)
         prepare_tts()
 
-    def _prepare_transitions(self, choice):
+    def _prepare_clips(self, choice):
         # Keep the same framed PCM format as the workers so either output can resample it.
         clips = {}
-        for text in LOCAL_TRANSITIONS:
+        for text in (*LOCAL_TRANSITIONS, WAKE_ACKNOWLEDGEMENT):
             try:
-                samples = self._synthesize_choice(text, choice, _TRANSITION_RATE, lambda: False)
+                samples = self._synthesize_choice(text, choice, _CLIP_RATE, lambda: False)
                 if samples is not None:
-                    trimmed = _trim_silence(samples, _TRANSITION_RATE)
-                    clips[text] = _TRANSITION_RATE.to_bytes(4, "little") + trimmed.astype("<f4").tobytes()
+                    trimmed = _trim_silence(samples, _CLIP_RATE)
+                    clips[text] = _CLIP_RATE.to_bytes(4, "little") + trimmed.astype("<f4").tobytes()
             except (RuntimeError, ValueError):
                 # Optional clips must not prevent wake-up or normal replies.
-                print("[tts] transition warmup failed", flush=True)
+                print("[tts] clip warmup failed", flush=True)
                 break
-        self._transitions = choice, clips
+        self._clips = choice, clips
 
     def synthesize(self, text, rate, cancelled):
         if cancelled():
@@ -214,7 +215,7 @@ class RoomSpeech:
             choice = self._choice()
         except RuntimeError:
             return None if cancelled() else _synthesize(text, rate, cancelled)
-        cached = self._transitions
+        cached = self._clips
         if cached is not None and cached[0] == choice and text in cached[1]:
             return None if cancelled() else _resample(cached[1][text], rate)
         return self._synthesize_choice(text, choice, rate, cancelled)

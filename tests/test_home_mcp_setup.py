@@ -243,6 +243,7 @@ class HomeMcpSetupTest(unittest.TestCase):
                     self.assertTrue(updated.startswith(prefix))
                     self.assertTrue(updated.endswith(suffix))
                     self.assertIn(template, updated)
+                    self.assertEqual(updated.count("get_weather_forecast"), 1)
                     self.assertEqual(updated.count(template.splitlines()[0]), 1)
                     self.assertEqual(updated.count(template.splitlines()[6]), 1)
                     self.assertIn("2. **私人偏好**：保留自定义行。", updated)
@@ -250,6 +251,12 @@ class HomeMcpSetupTest(unittest.TestCase):
                     self.assertNotIn("只有查偏好", updated)
                     mount_instance(**options)
                     self.assertEqual(rules.read_text(), updated)
+
+    def test_weather_rules_distinguish_current_and_maximum_wind(self):
+        voice = (Path(__file__).resolve().parents[1] / "docs/home-voice-prompt.md").read_text()
+        for rules in (MEMBER_RULE_MD, MIKE_RULE_MD, voice):
+            for term in ("get_weather_forecast", "全天最大风力", "wind_max_level", "当前风力", "current_wind_level"):
+                self.assertIn(term, rules)
 
     def test_family_notes_rules_use_mikes_openviking_and_protect_personal_records(self):
         voice = (Path(__file__).resolve().parents[1] / "docs/home-voice-prompt.md").read_text()

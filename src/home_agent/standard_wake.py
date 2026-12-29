@@ -35,7 +35,7 @@ from .home_store import HouseholdStore
 from .home_voice_bridge import HomeVoiceBridge, VoiceReply, VoiceTurnStream
 from .local_timer import LocalTimerManager, clock_question, spoken_time
 from .qa_settings import load_wake_names
-from .room_speech import LOCAL_TRANSITIONS
+from .room_speech import LOCAL_TRANSITIONS, WAKE_ACKNOWLEDGEMENT
 from .stream_tts import PipelinedSpeaker, clean_for_speech
 from .usb_voice import prepare_tts
 from .wake_turn import DEFAULT_WAKE_NAMES, WakeRequest, WakeTurn
@@ -133,6 +133,7 @@ class _VoiceTurn:
     speaker_name: str
     speaker_role: str
     local_reply: str | None = None
+    wake_ack: bool = False
     cue_warning: str = ""
     answer_start: float | None = None
     qa_ms: int | None = None
@@ -326,7 +327,8 @@ class StandardVoiceWake:
             if self.current.stream is not None:
                 self.bridge.cancel(self.current.stream.turn_id)
                 self.current.stream.close()
-            self._record_turn(self.current, reason)
+            if not self.current.wake_ack:
+                self._record_turn(self.current, reason)
             self.player.stop_playback()
         self.current = None
         self.queued = None
@@ -384,6 +386,8 @@ class StandardVoiceWake:
                 state, detail = "starting", "正在准备本地语音合成"
             elif self._announcement:
                 state, detail = "speaking", "正在播报家庭提醒或传话"
+            elif self.current and self.current.wake_ack:
+                state, detail = "speaking", "已唤醒，正在回应"
             elif self.current:
                 if self.speaking:
                     state, detail = "speaking", ("回答正通过 Mac 本机播报" if mac_output else "回答正通过 Wi-Fi 发送到音箱")
@@ -538,7 +542,7 @@ class StandardVoiceWake:
 
     def _dialogue_locked(self) -> _VoiceTurn | None:
         if self.current:
-            return self.current
+            return None if self.current.wake_ack else self.current
         if self._announcement is not None:
             # A timer or a proactive message is not part of the Q&A.
             return self._tail_turn if self._announcement is self._tail_cancel else None
@@ -589,7 +593,12 @@ class StandardVoiceWake:
             start = job.speech_start_at if job.speech_start_at is not None else now - job.duration_s
             end = job.speech_end_at if job.speech_end_at is not None else now
             overlap = any(start <= finish and end >= begin for begin, finish in self.output)
+            waiting = self.wake.waiting(speech_start_at=job.speech_start_at)
 
+            # Short acknowledgements fall below the fuzzy echo threshold. ASR may
+            # finish after the last-output token expires or another clip plays.
+            if waiting and overlap and normalized == _words(WAKE_ACKNOWLEDGEMENT):
+                return True
             if self.echo and now < self.echo[1]:
                 if _echo_token(normalized) == self.echo[0]:
                     return True
@@ -611,8 +620,13 @@ class StandardVoiceWake:
             if self.stats is not None:
                 self.stats.record_utterance(job, match=match, identified=bool(speaker))
 
+            if (prefix or waiting) and now - end > 8.0:
+                self._record("语音已过期")
+                return True
+
             # 1. Immediate interrupt / stop at any time during playback or active dialogue
-            if normalized in _STOP_WORDS and (self.current or self._announcement or self._in_followup_locked() or self._tail_turn):
+            if normalized in _STOP_WORDS and (waiting or self.current or self._announcement
+                                              or self._in_followup_locked() or self._tail_turn):
                 self.cancel_turn("已停止播报")
                 return True
 
@@ -620,7 +634,7 @@ class StandardVoiceWake:
             if normalized in _CANCEL_RELAY_WORDS and self._has_pending_relay():
                 cancelled = self.store.cancel_relay()
                 if cancelled and cancelled["status"] == "cancelled":
-                    self._cancel_locked("已取消待发传话")
+                    self.cancel_turn("已取消待发传话")
                     self._enqueue_local(
                         job, speaker,
                         f"好，已取消发给{cancelled['recipient_name']}的微信。",
@@ -644,12 +658,14 @@ class StandardVoiceWake:
             # 4. Standard wake-word handling (supports both "麦克，xxx" and "麦克" + next sentence)
             if prefix:
                 self._cancel_locked("重新唤醒，已中断")
+            elif waiting and normalized in _FILLER_WORDS:
+                return True
 
             # Use a single uniform speaker key inside WakeTurn so unrecognized speakers
             # or multi-person handoffs never fail WakeTurn's strict speaker equality check.
-            request = self.wake.hear(text, "family", allow_wake=prefix)
-            if not request:
-                handled = prefix or overlap
+            request = self.wake.hear(text, "family", allow_wake=prefix, speech_start_at=job.speech_start_at)
+            if not request and not prefix:
+                handled = overlap
                 if not handled and self.on_ambient is not None:
                     sid, sname, srole = self._resolve_speaker(speaker)
                     ambient_payload = {
@@ -661,7 +677,10 @@ class StandardVoiceWake:
                         "observed_at": job.observed_at,
                     }
             else:
-                question = request.question.strip()
+                if self.current and self.current.wake_ack:
+                    # The user started asking before the acknowledgement finished.
+                    self._cancel_locked("已收到问题")
+                question = request.question.strip() if request else ""
                 if _words(question) in _STOP_WORDS:
                     self.wake.cancel()
                     return True
@@ -676,12 +695,17 @@ class StandardVoiceWake:
                         )
                         return True
 
-                if not self.player.ready or not self.prepared or now - end > 8.0:
+                if not self.player.ready or not self.prepared:
                     self.wake.cancel()
-                    self._record("设备未就绪或语音已过期")
+                    self._record("设备未就绪")
                     return True
 
-                self._submit_question_locked(job, question, speaker, request=request)
+                if request is None:
+                    # The next question can repeat the previous answer verbatim.
+                    self.spoken_words = ""
+                    self._enqueue_local(job, None, WAKE_ACKNOWLEDGEMENT, wake_ack=True)
+                else:
+                    self._submit_question_locked(job, question, speaker, request=request)
                 return True
 
         if ambient_payload is not None and self.on_ambient is not None:
@@ -691,10 +715,11 @@ class StandardVoiceWake:
                 pass
         return handled
 
-    def _enqueue_local(self, job, speaker: str | None, reply_text: str, *, question: str = "") -> None:
+    def _enqueue_local(self, job, speaker: str | None, reply_text: str, *, question: str = "",
+                       wake_ack: bool = False) -> None:
         sid, sname, srole = self._resolve_speaker(speaker)
-        req = WakeRequest(question=question or reply_text, speaker=sid, cancelled=threading.Event())
-        if self.stats is not None:
+        req = WakeRequest(question=question, speaker=sid, cancelled=threading.Event())
+        if not wake_ack and self.stats is not None:
             self.stats.record_wake()
         self.queued = self.current = _VoiceTurn(
             request=req,
@@ -705,6 +730,7 @@ class StandardVoiceWake:
             speaker_name=sname,
             speaker_role=srole,
             local_reply=reply_text,
+            wake_ack=wake_ack,
         )
         self.lock.notify_all()
 
@@ -900,6 +926,24 @@ class StandardVoiceWake:
                     self._tail_turn = None
                     self._tail_cancel = None
 
+    def _acknowledge_wake(self, item: _VoiceTurn) -> None:
+        """Use the playback worker and echo filter without starting a Q&A turn."""
+        played = False
+        try:
+            assert item.local_reply is not None
+            played = self._speak_segment(item, item.local_reply, interim=True)
+        except Exception as exc:
+            report_playback_error("wake", exc)
+        finally:
+            with self.lock:
+                if self.current is item:
+                    if not self._valid(item):
+                        self.wake.cancel()
+                    elif played:
+                        self.wake.acknowledged()
+                    self.current = None
+                    self.lock.notify_all()
+
     def _answer(self, item: _VoiceTurn) -> None:
         status: str | None = None
         answered = False
@@ -1009,7 +1053,9 @@ class StandardVoiceWake:
                             item, self.queued = self.queued, None
                         elif self._announce_queue and self.current is None and self._announcement is None:
                             announcement = self._announce_queue.popleft()
-                    if item is not None:
+                    if item is not None and item.wake_ack:
+                        self._acknowledge_wake(item)
+                    elif item is not None:
                         self._answer(item)
                     elif announcement is not None:
                         # A dropped announcement is not a failed TTS warmup.

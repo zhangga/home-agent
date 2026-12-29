@@ -15,6 +15,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from .cn_calendar import parse_date_input
 from .family_notes import FamilyNotes, NOTE_ID, REVISION
 from .home_delivery import DEFAULT_OVSA_DIR, HouseholdDispatcher
 from .home_store import DEFAULT_DB_PATH, HouseholdStore, local_now
@@ -474,9 +475,24 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "get_weather_forecast",
+        "description": (
+            "只查天气或风力时调用。预报在气温后报全天最大风力（wind_max_level），"
+            "问现在几级风只看 current_wind_level。缺失时不要猜测。"
+        ),
+        "annotations": {"readOnlyHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "maxLength": 40, "description": "查询城市，默认用简报城市。客厅访客须明确指定城市"},
+                "date": {"type": "string", "description": "今天（默认）、明天、后天或对应的 YYYY-MM-DD"},
+            },
+        },
+    },
+    {
         "name": "get_morning_briefing",
         "description": (
-            "获取指定日期（默认今天）的一站式家庭晨报：实时天气与穿衣/带伞建议、当日校内课与兴趣班（含随课物品提醒）、"
+            "获取指定日期（默认今天）的一站式家庭晨报：天气、气温、最大风力与穿衣/带伞建议、当日校内课与兴趣班（含随课物品提醒）、"
             "全家当日日程/待办及可选买菜清单摘要。家人说“早安/早上好/今天早报/今天天气和安排”时直接调用此工具。"
         ),
         "inputSchema": {
@@ -592,6 +608,25 @@ class HomeMcpService:
                 return self.review.call(name, args)
             if not self.review.allows(name):
                 raise ValueError("后台仅整理，由微信主助手处理家庭资料变更。")
+        if name == "get_weather_forecast":
+            city = args.get("city", "")
+            if not isinstance(city, str) or len(city) > 40:
+                raise ValueError("请提供不超过 40 个字符的城市名称。")
+            city = city.strip()
+            if not city:
+                if self.source == "voice" and self.store.get_state()["guest_mode"]:
+                    raise ValueError("访客模式下请先指定要查询天气的城市。")
+                city = self.store.get_briefing_settings()["city"]
+            today = local_now().date()
+            target = parse_date_input(args.get("date"), today=today)
+            forecast = self.weather_fetcher(city) if self.weather_fetcher is not None else None
+            day = forecast.for_date(target) if forecast is not None else None
+            if day is None:
+                raise ValueError(f"暂未查到{city} {target} 的天气预报。")
+            label = {0: "今天", 1: "明天", 2: "后天"}.get((target - today).days, f"{target.month}月{target.day}日")
+            weather = day.to_dict(day_label=label)
+            return _render(weather["spoken_summary"], weather)
+
         # School material is also readable and editable through its linked records.
         if name in {
             "save_family_notes", "find_family_notes", "delete_family_note",
