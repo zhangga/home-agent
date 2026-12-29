@@ -23,8 +23,11 @@ import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable
+
+from pypinyin import Style, lazy_pinyin
 
 from .followup import judge_followup
 from .home_delivery import play_next_room_relay
@@ -61,6 +64,51 @@ def _echo_token(words: str) -> bytes:
     return hashlib.sha256(words.encode("utf-8")).digest()
 
 
+def _best_window_match(needle: str | list[str], haystack: str | list[str]) -> float:
+    ln, lh = len(needle), len(haystack)
+    if ln == 0 or lh == 0:
+        return 0.0
+    if lh <= ln + 4:
+        matcher = SequenceMatcher(None, needle, haystack, autojunk=False)
+        matched = sum(block.size for block in matcher.get_matching_blocks())
+        return 0.5 * matcher.ratio() + 0.5 * (matched / ln)
+    win = min(lh, int(ln * 1.4) + 4)
+    step = max(1, ln // 4)
+    best = 0.0
+    starts = list(range(0, lh - win + 1, step))
+    tail = lh - win
+    if not starts or starts[-1] != tail:
+        starts.append(tail)
+    for start in starts:
+        segment = haystack[start:start + win]
+        matcher = SequenceMatcher(None, needle, segment, autojunk=False)
+        matched = sum(block.size for block in matcher.get_matching_blocks())
+        score = 0.5 * matcher.ratio() + 0.5 * (matched / ln)
+        if score > best:
+            best = score
+    return best
+
+
+def _is_fuzzy_echo(normalized: str, spoken_words: str) -> bool:
+    """Catch speaker playback recaptured during overlap even with ASR substitutions."""
+    if len(normalized) < 5 or not spoken_words:
+        return False
+    recent = spoken_words[-240:]
+    char_score = _best_window_match(normalized, recent)
+    if len(normalized) < 10 and char_score >= 0.65:
+        return True
+    if len(normalized) >= 10 and char_score >= 0.58:
+        return True
+    if char_score < 0.35:
+        return False
+    u_syl = [s.casefold() for s in lazy_pinyin(normalized, style=Style.NORMAL) if s.strip()]
+    s_syl = [s.casefold() for s in lazy_pinyin(recent, style=Style.NORMAL) if s.strip()]
+    syl_score = _best_window_match(u_syl, s_syl)
+    if len(normalized) >= 10:
+        return syl_score >= 0.62 or (char_score >= 0.50 and syl_score >= 0.56)
+    return syl_score >= 0.70 or (char_score >= 0.58 and syl_score >= 0.62)
+
+
 @dataclass
 class _EngineShim:
     timeout_s: int = 60
@@ -91,6 +139,7 @@ class _VoiceTurn:
     stream: VoiceTurnStream | None = None
     answer: str = ""
     deferred: _Candidate | None = None
+    allow_local_transition: bool = True
 
 
 class StandardVoiceWake:
@@ -520,7 +569,9 @@ class StandardVoiceWake:
                 item.deferred = candidate
                 return
             self._cancel_locked("已收到更正")
-            self._submit_question_locked(candidate, candidate.text, candidate.speaker)
+            self._submit_question_locked(
+                candidate, candidate.text, candidate.speaker, allow_local_transition=False
+            )
 
     def consume(self, job, text: str, speaker: str | None, revision=None, *, continuation=None, match=None):
         """Return True if handled by the voice assistant, False if ambient speech."""
@@ -553,7 +604,8 @@ class StandardVoiceWake:
                         return True
             if (overlap and not prefix and normalized not in _STOP_WORDS
                     and normalized not in _CANCEL_RELAY_WORDS
-                    and len(normalized) >= 3 and normalized in self.spoken_words):
+                    and len(normalized) >= 3
+                    and (normalized in self.spoken_words or _is_fuzzy_echo(normalized, self.spoken_words))):
                 return True
 
             if self.stats is not None:
@@ -663,6 +715,7 @@ class StandardVoiceWake:
         speaker: str | None,
         *,
         request: WakeRequest | None = None,
+        allow_local_transition: bool = True,
     ) -> None:
         sid, sname, srole = self._resolve_speaker(speaker)
         req = request or WakeRequest(question=question, speaker=sid, cancelled=threading.Event())
@@ -687,6 +740,7 @@ class StandardVoiceWake:
             speaker_name=sname,
             speaker_role=srole,
             local_reply=local_reply,
+            allow_local_transition=allow_local_transition,
         )
         self.lock.notify_all()
 
@@ -729,7 +783,7 @@ class StandardVoiceWake:
             return self.speaker.speak_text(clean, tail or item.request.cancelled, generation=item.generation)
         finally:
             with self.lock:
-                interval[1] = time.monotonic() + 0.35
+                interval[1] = time.monotonic() + 0.5
                 if self.current is item:
                     self.speaking = False
                 if self.enabled:
@@ -773,20 +827,31 @@ class StandardVoiceWake:
         if pending and self._can_follow_locked(item, pending):
             self._close_followup_locked()
             self._cancel_tail_locked()
-            self._submit_question_locked(pending, pending.text, pending.speaker)
+            self._submit_question_locked(
+                pending, pending.text, pending.speaker, allow_local_transition=False
+            )
 
     def _wait_for_answer(self, item: _VoiceTurn, stream: VoiceTurnStream, start: float) -> VoiceReply | None:
         """Serialize both sources on the playback worker. The socket keeps queuing replies."""
         cancel = item.request.cancelled
         deadline = start + self.engine.timeout_s
-        first_deadline = min(deadline, start + LOCAL_TRANSITION_DELAY)
-        first = stream.next_chunk(first_deadline - time.monotonic(), cancel)
-        if first is not None and not first.interim:
-            return first
-        if stream.closed.is_set() or not self._valid(item) or time.monotonic() >= deadline:
-            return None
-
-        transition = first.text if first is not None else random.choice(LOCAL_TRANSITIONS)
+        if item.allow_local_transition:
+            first_deadline = min(deadline, start + LOCAL_TRANSITION_DELAY)
+            first = stream.next_chunk(first_deadline - time.monotonic(), cancel)
+            if first is not None and not first.interim:
+                return first
+            if stream.closed.is_set() or not self._valid(item) or time.monotonic() >= deadline:
+                return None
+            transition = first.text if first is not None else random.choice(LOCAL_TRANSITIONS)
+        else:
+            # Follow-up turns never inject stock local filler; wait for the model's
+            # own interim/final answer or a silent decision.
+            first = stream.next_chunk(deadline - time.monotonic(), cancel)
+            if first is not None and not first.interim:
+                return first
+            if first is None or stream.closed.is_set() or not self._valid(item) or time.monotonic() >= deadline:
+                return None
+            transition = first.text
         try:
             self._speak_segment(item, transition, interim=True)
         except Exception as exc:
@@ -874,6 +939,8 @@ class StandardVoiceWake:
             if answer is None:
                 if item.request.cancelled.is_set():
                     status = "本轮已中断"
+                elif stream.silent.is_set():
+                    status = "无关话语，已静默"
                 else:
                     self._speak_segment(item, "这次思考超时了，请再问一次吧。")
                     status = "问答超时"

@@ -32,6 +32,7 @@ class VoiceTurnStream:
         self._queue: queue.Queue[VoiceReply | None] = queue.Queue()
         self.accepted = threading.Event()
         self.rejected_error: str | None = None
+        self.silent = threading.Event()
         self.closed = threading.Event()
 
     def _push(self, frame: dict[str, Any] | None) -> None:
@@ -249,6 +250,10 @@ class HomeVoiceBridge:
             turn.closed.set()
             turn._push(None)
         elif ftype == "cancelled":
+            turn.closed.set()
+            turn._push(None)
+        elif ftype == "silent":
+            turn.silent.set()
             turn.closed.set()
             turn._push(None)
         elif ftype == "reply":

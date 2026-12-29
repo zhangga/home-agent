@@ -67,7 +67,20 @@ MANIFEST: dict[str, Any] = {
 }
 
 
-def _is_interim(payload: dict[str, Any]) -> bool:
+def _core_db_path() -> Path | None:
+    try:
+        cfg = json.loads(os.environ.get("PERSONAL_AGENT_CONNECTOR_CONFIG", "{}"))
+        if not isinstance(cfg, dict) or cfg.get("instance") != CHANNEL:
+            return None
+        data_dir = str(cfg.get("dataDir") or "").strip()
+        if not data_dir:
+            return None
+        return Path(data_dir) / "superagent.sqlite3"
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_interim(payload: dict[str, Any], *, db_path: Path | None = None) -> bool:
     """Recover the delivery flag, never infer it from the words in an answer."""
     inp = payload["input"]
     for source in (inp, payload, payload.get("metadata")):
@@ -79,11 +92,10 @@ def _is_interim(payload: dict[str, Any]) -> bool:
     key = inp.get("idempotency_key")
     if not isinstance(key, str) or not key:
         return False
+    path = db_path or _core_db_path()
+    if path is None or not path.is_file():
+        return False
     try:
-        cfg = json.loads(os.environ.get("PERSONAL_AGENT_CONNECTOR_CONFIG", "{}"))
-        if not isinstance(cfg, dict) or cfg.get("instance") != CHANNEL:
-            return False
-        path = Path(cfg.get("dataDir", "")) / "superagent.sqlite3"
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
             row = db.execute("""
                 SELECT json_type(j.detail_json, '$.interim')
@@ -258,6 +270,8 @@ class VoiceConnectorBridge:
         now_fn: Callable[[], dt.datetime] = _local_now,
         monotonic_fn: Callable[[], float] = time.monotonic,
         respect_saved_auto_reset: bool = True,
+        core_db_path: Path | None = None,
+        decision_poll_interval_s: float = 0.15,
     ):
         self.socket_path = Path(socket_path).expanduser()
         self.state_path = Path(state_path).expanduser() if state_path else self.socket_path.with_name("home-voice-session.json")
@@ -266,6 +280,8 @@ class VoiceConnectorBridge:
         self._activity_probe = activity_probe
         self._now = now_fn
         self._monotonic = monotonic_fn
+        self._core_db_path_override = Path(core_db_path).expanduser() if core_db_path else None
+        self._decision_poll_interval_s = max(0.02, float(decision_poll_interval_s))
 
         self._stdout = stdout or sys.stdout
         self._stdout_lock = threading.Lock()
@@ -274,11 +290,13 @@ class VoiceConnectorBridge:
         self._started_mono = 0.0
         self._stopping = False
         self._stop_event = threading.Event()
+        self._decision_wake = threading.Event()
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._maintenance_thread: threading.Thread | None = None
+        self._decision_thread: threading.Thread | None = None
         self._clients: set[socket.socket] = set()
-        # Active voice turns keyed by message_id: {id, conversation_id, expires, reply_seq}
+        # Active voice turns keyed by message_id: {id, event_id, conversation_id, expires, reply_seq, final_replied}
         self._turns: dict[str, dict[str, Any]] = {}
         self._active_turn_id: str | None = None
         self._cancelled_ids: set[str] = set()
@@ -455,6 +473,92 @@ class VoiceConnectorBridge:
             )
             self._maintenance_thread.start()
 
+    def _ensure_decision_thread(self) -> None:
+        with self._state_lock:
+            if self._stopping:
+                return
+            if self._decision_thread is not None and self._decision_thread.is_alive():
+                return
+            self._decision_thread = threading.Thread(
+                target=self._decision_watch_loop,
+                name="home-voice-decisions",
+                daemon=True,
+            )
+            self._decision_thread.start()
+
+    def _decision_watch_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._state_lock:
+                has_pending = any(not info.get("final_replied") for info in self._turns.values())
+                if not has_pending:
+                    self._decision_wake.clear()
+            if not has_pending:
+                self._decision_wake.wait()
+                continue
+            try:
+                self.poll_silent_decisions()
+            except Exception:
+                pass
+            self._stop_event.wait(self._decision_poll_interval_s)
+
+    def poll_silent_decisions(self) -> list[str]:
+        """Propagate SuperAgent `stay_silent` outcomes so voice turns close instead of timing out."""
+        now = self._monotonic()
+        with self._state_lock:
+            self._prune_turns_locked(now)
+            pending = [
+                (tid, str(info.get("event_id") or f"voice-{tid}"), int(info.get("reply_seq") or 0))
+                for tid, info in self._turns.items()
+                if not info.get("final_replied")
+            ]
+        if not pending:
+            return []
+        db_path = self._core_db_path_override or _core_db_path()
+        if db_path is None or not db_path.is_file():
+            return []
+
+        placeholders = ",".join("?" for _ in pending)
+        params = [CHANNEL, *(ev_id for _, ev_id, _ in pending)]
+        try:
+            with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
+                rows = db.execute(
+                    f"SELECT event_id, outcome, covered_by FROM decisions "
+                    f"WHERE connector_instance = ? AND event_id IN ({placeholders})",
+                    params,
+                ).fetchall()
+        except (sqlite3.Error, OSError, ValueError):
+            return []
+        if not rows:
+            return []
+
+        by_event = {str(ev_id): (str(outcome or ""), covered_by) for ev_id, outcome, covered_by in rows}
+        silenced: list[str] = []
+        with self._state_lock:
+            for tid, ev_id, _ in pending:
+                info = self._turns.get(tid)
+                if info is None or info.get("final_replied"):
+                    continue
+                record = by_event.get(ev_id)
+                if record is None:
+                    continue
+                outcome, covered_by = record
+                is_silent = outcome == "silent"
+                is_covered_without_reply = (
+                    outcome == "delivered"
+                    and isinstance(covered_by, str)
+                    and bool(covered_by)
+                    and covered_by != ev_id
+                    and int(info.get("reply_seq") or 0) == 0
+                )
+                if is_silent or is_covered_without_reply:
+                    self._turns.pop(tid, None)
+                    if self._active_turn_id == tid:
+                        self._active_turn_id = None
+                    silenced.append(tid)
+        for tid in silenced:
+            self._broadcast_clients({"type": "silent", "id": tid})
+        return silenced
+
     def _maintenance_loop(self) -> None:
         interval = max(1.0, float(self.reset_policy.check_interval_s))
         if self._activity_probe is not None and not self._stop_event.wait(2.0):
@@ -489,6 +593,7 @@ class VoiceConnectorBridge:
 
     def stop_socket_server(self) -> None:
         self._stop_event.set()
+        self._decision_wake.set()
         with self._state_lock:
             self._stopping = True
             self._started = False
@@ -802,9 +907,11 @@ class VoiceConnectorBridge:
             self._cancelled_ids.discard(turn_id)
             self._turns[turn_id] = {
                 "id": turn_id,
+                "event_id": f"voice-{turn_id}",
                 "conversation_id": conv_id,
                 "expires": now + ttl,
                 "reply_seq": 0,
+                "final_replied": False,
             }
             self._active_turn_id = turn_id
             self._last_voice_mono = now
@@ -814,6 +921,8 @@ class VoiceConnectorBridge:
                 self._session_state["session_day"] = session_day_key(now_dt, self.reset_policy.reset_hour)
             self._save_session_state_locked()
             session_snap = self._session_snapshot_locked()
+        self._ensure_decision_thread()
+        self._decision_wake.set()
 
         role_zh = {"parent": "家长", "adult": "成人", "child": "儿童"}.get(speaker_role, speaker_role)
         tags = [f"说话人: {speaker_name}({role_zh})"]
@@ -884,6 +993,7 @@ class VoiceConnectorBridge:
                 self._started_mono = self._monotonic()
                 session_snap = self._session_snapshot_locked()
             self._ensure_maintenance_thread()
+            self._ensure_decision_thread()
             self._broadcast_clients({"type": "ready", "started": True, "session": session_snap})
             return {}
         if op == "pause":
@@ -949,6 +1059,11 @@ class VoiceConnectorBridge:
             raise ValueError("empty content text")
 
         now = self._monotonic()
+        is_interim = (
+            _is_interim(payload, db_path=self._core_db_path_override)
+            if name in ("message.reply", "message.send")
+            else False
+        )
         silent_meta: dict[str, Any] | None = None
         silent_tid = ""
         with self._state_lock:
@@ -969,6 +1084,8 @@ class VoiceConnectorBridge:
                         # Late reply after expiry or reconnect: still acknowledge Core cleanly
                         return {"message_id": f"expired-{turn_id or msg_seq}", "dropped": True}
                     turn["reply_seq"] += 1
+                    if not is_interim:
+                        turn["final_replied"] = True
                     reply_seq = turn["reply_seq"]
                     # Keep turn alive so an interim reply can be followed by the final reply!
                     turn["expires"] = max(turn["expires"], now + 60.0)
@@ -989,6 +1106,8 @@ class VoiceConnectorBridge:
                 active = self._turns.get(self._active_turn_id) if self._active_turn_id else None
                 if active is not None and active["conversation_id"] == chat_id:
                     active["reply_seq"] += 1
+                    if not is_interim:
+                        active["final_replied"] = True
                     self._last_voice_mono = now
                     frame = {"type": "reply", "id": active["id"], "seq": active["reply_seq"], "text": text}
                     mid = f"spoken-{active['id']}-{active['reply_seq']}"
@@ -1001,7 +1120,7 @@ class VoiceConnectorBridge:
         if silent_meta is not None:
             return self._complete_silent_reset(silent_tid, silent_meta, text)
 
-        if _is_interim(payload):
+        if is_interim:
             if frame["type"] == "announce":
                 return {"message_id": f"dropped-{msg_seq}", "dropped": True}
             frame["interim"] = True

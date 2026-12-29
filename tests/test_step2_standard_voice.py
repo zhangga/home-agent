@@ -109,7 +109,7 @@ class SpokenTransitionTest(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, PERSONAL_AGENT_CONNECTOR_CONFIG=config))
         socket = self.root / "room.sock"
         self.events = io.StringIO()
-        self.connector = VoiceConnectorBridge(socket, stdout=self.events)
+        self.connector = VoiceConnectorBridge(socket, stdout=self.events, decision_poll_interval_s=0.03)
         self.addCleanup(self.connector.stop_socket_server)
         self.request("start")
         self.bridge = HomeVoiceBridge(socket)
@@ -460,6 +460,107 @@ class SpokenTransitionTest(unittest.TestCase):
         self.reply("明天多云。")
         self.wait_for(lambda: self.wake.recent_turns())
         self.assertEqual(self.player.spoken, ["明天多云。"])
+
+    @patch("home_agent.standard_wake.LOCAL_TRANSITION_DELAY", 0.05)
+    def test_followup_stay_silent_closes_cleanly_without_local_transition_or_timeout(self):
+        db = sqlite3.connect(self.root / "superagent.sqlite3")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE decisions (
+                connector_instance TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                scope_key TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                decided_at_ms INTEGER NOT NULL,
+                covered_by TEXT,
+                PRIMARY KEY (connector_instance, event_id)
+            );
+        """)
+        self.ask()
+        self.reply("明天有雨。")
+        self.wait_for(lambda: self.wake.recent_turns())
+        self.assertEqual(self.player.cues, 1)
+
+        # Follow-up keeps the cue, never injects stock local "我想想", and closes
+        # silently as soon as SuperAgent records stay_silent.
+        self.wake.judge = Mock(return_value="follow")
+        self.player.speak_event.clear()
+        self.say("旁白误触发测试。")
+        self.wait_for(lambda: len(self.events.getvalue().splitlines()) == 2)
+        self.assertEqual(self.player.cues, 2)
+        self.assertFalse(self.player.speak_event.wait(0.18))
+        self.assertEqual(self.player.spoken, ["明天有雨。"])
+
+        follow_ev = json.loads(self.events.getvalue().splitlines()[-1])
+        db.execute(
+            "INSERT INTO decisions VALUES ('home-voice', ?, 2, 'room', 'silent', 1000, NULL)",
+            (follow_ev["id"],),
+        )
+        db.commit()
+        self.wait_for(lambda: len(self.wake.recent_turns()) == 2)
+        self.assertEqual(self.wake.recent_turns()[0]["status"], "无关话语，已静默")
+        self.assertEqual(self.wake.snapshot(False)["state"], "ready")
+        self.assertEqual(self.player.spoken, ["明天有雨。"])
+
+    @patch("home_agent.standard_wake.LOCAL_TRANSITION_DELAY", 0.05)
+    def test_followup_keeps_model_interim_without_local_filler(self):
+        self.ask()
+        self.reply("明天有雨。")
+        self.wait_for(lambda: self.wake.recent_turns())
+
+        self.wake.judge = Mock(return_value="follow")
+        self.player.speak_event.clear()
+        self.say("那后天呢？")
+        self.wait_for(lambda: len(self.events.getvalue().splitlines()) == 2)
+        follow_mid = json.loads(self.events.getvalue().splitlines()[-1])["message"]["id"]
+        # Exceeds LOCAL_TRANSITION_DELAY without stock filler.
+        self.assertFalse(self.player.speak_event.wait(0.15))
+        self.assertEqual(self.player.spoken, ["明天有雨。"])
+
+        # Model's own meaningful interim still plays before final answer.
+        self.request("action", name="message.reply", input={
+            "message_id": follow_mid, "interim": True, "content": {"type": "markdown", "text": "好，我查一下后天天气。"},
+        })
+        self.assertTrue(self.player.speak_event.wait(1.0))
+        self.request("action", name="message.reply", input={
+            "message_id": follow_mid, "content": {"type": "markdown", "text": "后天晴天。"},
+        })
+        self.wait_for(lambda: len(self.wake.recent_turns()) == 2)
+        self.assertEqual(self.player.spoken, ["明天有雨。", "好，我查一下后天天气。", "后天晴天。"])
+
+    def test_fuzzy_echo_during_overlap_is_dropped_but_post_playback_followup_works(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        speak = self.player.speak
+
+        def blocking_speak(*args, **kwargs):
+            return speak(*args, **kwargs) and release.wait(2)
+
+        self.player.speak = blocking_speak
+        self.wake.judge = Mock(return_value="follow")
+        self.ask()
+        self.reply("今天晴但挺冷，想玩点新鲜的就来场冬日寻宝，看看谁先找到松果和红叶。")
+        self.assertTrue(self.player.speak_event.wait(1))
+
+        # Recaptured speaker echo with ASR substitutions during playback must be dropped.
+        self.say("想来点新鲜的，就来长东苑学道，看看谁先找到三宝。")
+        self.wake.judge.assert_not_called()
+        release.set()
+        self.wait_for(lambda: self.wake.recent_turns())
+        self.assertEqual(len(self.events.getvalue().splitlines()), 1)
+
+        # After playback + echo tail ends, a real follow-up sharing topic words still passes.
+        later = time.monotonic() + 1.0
+        self.assertTrue(self.wake.consume(
+            _FakeJob(speech_start_at=later, speech_end_at=later + 0.8),
+            "冬日寻宝怎么玩？",
+            None,
+        ))
+        self.wake.checks.submit(lambda: None).result(timeout=1)
+        self.wake.judge.assert_called_once()
+        self.wait_for(lambda: len(self.events.getvalue().splitlines()) == 2)
+        self.assertIn("冬日寻宝怎么玩", self.events.getvalue())
 
 
 class Step2StandardVoiceTest(unittest.TestCase):
