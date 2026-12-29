@@ -209,8 +209,19 @@ class FamilyNotes:
                 raise RuntimeError("该资料的迁移尚未核验完成，请先重试迁移，再更正或撤回。")
 
     def save(self, notes: list[dict], *, added_by: str, source: str) -> list[str]:
+        return list(self.save_verified(notes, added_by=added_by, source=source))
+
+    def save_verified(self, notes: list[dict], *, added_by: str, source: str) -> dict[str, str]:
+        """Return IDs and revisions of the exact bytes confirmed in the family space."""
         with self.mutation():
             return self._save(notes, added_by=added_by, source=source)
+
+    def check_revisions(self, revisions: dict[str, str]) -> None:
+        space = _FamilySpace(self.ovsa_dir)
+        for note_id, revision in revisions.items():
+            raw = space.read(note_id)
+            if raw is None or _revision(raw) != revision:
+                raise NoteConflict("资料已撤回或变更，请重新核对，不能自动补写原文。")
 
     def _current_ids(self, space, notes):
         # An edit keeps its original URI. Find current content directly in OV,
@@ -222,7 +233,7 @@ class FamilyNotes:
             return {}  # First write to this collection.
         return {_content_id(n): n["id"] for n in self._read_matches(space, candidates, None, None, "")}
 
-    def _save(self, notes: list[dict], *, added_by: str, source: str) -> list[str]:
+    def _save(self, notes: list[dict], *, added_by: str, source: str) -> dict[str, str]:
         if not isinstance(notes, list) or not 1 <= len(notes) <= 50:
             raise ValueError("每次请提供 1–50 条家庭资料。")
         validated = [_validate(n) for n in notes]
@@ -231,6 +242,7 @@ class FamilyNotes:
         now = local_now()
         operations = {}
         saved = {}
+        revisions = {}
         for note in validated:
             note_id = note.get("id")
             if note_id is None:
@@ -254,6 +266,7 @@ class FamilyNotes:
                 continue
             saved[note_id] = values
             if old and note_fields(old) == values:
+                revisions[note_id] = old["revision"]
                 continue
             if old and "id" not in note:
                 raise ValueError("该资料已有更正，请按编号核对，不能用旧内容覆盖。")
@@ -262,6 +275,7 @@ class FamilyNotes:
             record = dict(values, added_by=added_by, source=source, created_at=now.isoformat(timespec="microseconds"))
             guard = {"expected_sha256": note["revision"]} if old else {"if_absent": True}
             operations[note_id] = dict(uri=space.uri(note_id), mode="upsert", content=_encode(record), **guard)
+            revisions[note_id] = _revision(operations[note_id]["content"])
 
         if operations:
             try:
@@ -279,8 +293,13 @@ class FamilyNotes:
             except Conflict as exc:
                 raise NoteConflict("家庭资料已变化，请重新查询后再更正。") from exc
             except RuntimeError as exc:
-                raise RuntimeError("家庭 OpenViking 写入未完全确认，请查询后重试。") from exc
-        return list(saved)
+                # A timeout can follow a successful commit. Retry verification
+                # once, never replay a write that could undo a withdrawal.
+                try:
+                    self.check_revisions(revisions)
+                except RuntimeError:
+                    raise RuntimeError("家庭 OpenViking 写入未完全确认，请查询后重试。") from exc
+        return revisions
 
     def get(self, note_id: str) -> dict | None:
         _check_id(note_id)

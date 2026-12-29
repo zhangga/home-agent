@@ -3,12 +3,14 @@
 import io
 import json
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from home_agent.home_mcp_setup import MEMBER_RULE_MD, MIKE_RULE_MD, main, mount_instance, setup_mike_instance
+from home_agent.weixin_review import ACTION_ENV, REVIEW_ACTIONS
 
 
 class HomeMcpSetupTest(unittest.TestCase):
@@ -290,6 +292,35 @@ class HomeMcpSetupTest(unittest.TestCase):
                 mount_instance(**options)
             self.assertEqual(rules.read_text(), broken)
             self.assertEqual(config.read_text(), "# untouched\n")
+
+    def test_review_mount_only_wraps_codex_wechat_and_preserves_custom_entries(self):
+        workspace = self.root / "wechat"
+        options = dict(workspace=workspace, runtime="codex", actor="alice", source="weixin",
+                       db_path=self.root / "db", ovsa_dir=self.root, launcher=self.root / "launcher")
+        config, rules = mount_instance(**options, dry_run=True)
+        self.assertFalse(config.exists())
+        config.parent.mkdir(parents=True)
+        config.write_text('[mcp_servers.weather]\ncommand = "weather"\n')
+        mount_instance(**options)
+        before = config.read_text()
+        mount_instance(**options)
+        self.assertEqual(config.read_text(), before)
+        servers = tomllib.loads(before)["mcp_servers"]
+        self.assertEqual(servers["weather"]["command"], "weather")
+        self.assertEqual(servers["personal_agent"]["disabled_tools"], list(REVIEW_ACTIONS))
+        self.assertEqual(servers["home_agent"]["env_vars"], list(ACTION_ENV))
+        self.assertIn("--weixin-review", servers["home_agent"]["args"])
+        for term in ("family_review", "event_ids", "task_ids", "share", "private", "ask", "none"):
+            self.assertIn(term, rules.read_text())
+        mount_instance(**dict(options, actor="mike", source="voice"))
+        self.assertNotIn("personal_agent", config.read_text())
+        self.assertNotIn("--weixin-review", config.read_text())
+        self.assertNotIn("family_review", rules.read_text())
+        config.write_text('[mcp_servers.personal_agent]\ncommand = "mine"\n')
+        with self.assertRaisesRegex(ValueError, "personal_agent"):
+            mount_instance(**options)
+        self.assertIn('command = "mine"', config.read_text())
+        self.assertNotIn("family_review", rules.read_text())
 
     def test_dry_run_previews_other_runtime_without_writes(self):
         info = self.setup_mike(runtime="codex", model="requested", dry_run=True)

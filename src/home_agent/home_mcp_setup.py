@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import re
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from .home_mcp import build_mcp_config_snippet
 from .home_store import DEFAULT_DB_PATH, HouseholdStore
 from .home_voice_connector import DEFAULT_SOCKET_PATH
 from .ovsa_status import mike_router, read_ovsa_agents
+from .weixin_review import ACTION_ENV, REVIEW_ACTIONS
 
 MCP_RUNTIMES = ("codex", "agy")
 
@@ -72,6 +74,15 @@ MEMBER_RULE_MD = """# 家庭共享能力（home_agent MCP）
 6. **微信个人资料**。仅在本人私聊中处理，群聊和外部请求不得读写家庭资料。本人想分享以前的某份资料时，只在其个人空间定位指定内容，禁止扫描全库。原件和私人内容留在个人空间。
 7. **照片、PDF 和后台任务**。例如“把这份练习整理好，回家让麦克给孩子听写”，应把核实过的听写词共享给家庭。委派整理时让后台返回具体内容，主助手核对后统一保存，分别说明文件交付和家庭共享的结果。
 """ + FAMILY_NOTES_RULES
+
+WEIXIN_REVIEW_RULES = """
+## 本人微信每条消息的共享判断
+- 主助手在回复、静默、委派或追加任务时，用 home_agent 提供的同名 SuperAgent 工具，随操作提交 family_review。每条实际处理的输入各一项，例如 [{"event_id":"原样复制 event= 的值","decision":"none"}]。不要在微信里展示判断字段。中途进度不结算。
+- 只看本人当前请求、上下文和对应附件或后台结果。先排除个人隐私和明确私存。逐条复核错题、听写、正式校方通知、家庭生活约定和偏好，有明确家庭用途的非敏感摘要选 share。仅个人选 private，范围或归属不清选 ask 并私聊询问，闲聊、查询、撤回或只操作日程清单等无需新增记忆选 none。群聊和外部请求不操作家庭资料。
+- share 先调用 save_family_notes，另传 event_ids（仅列这批摘要对应的 event=）。同条混有隐私时只共享独立的非敏感部分。核对成功后才能报已共享。暂时失败时先查证，用相同日期和内容重试一次。撤回、版本冲突不自动补写。仍未确认时用 ask 向本人说明未完成的部分，询问是否稍后再试。
+- 合并处理时逐条覆盖 covers 或 trigger_ids。单条取 response_to_id 或 decision_id，reply_message 和 react_to_message 显式提供 response_to_id 或 covers。只复制 event=，不用 message_id。收到缺项错误就补齐判断再提交。
+- 委派图片、PDF 时，尚无可靠内容选 none，私存要求随任务传达。后台只整理，主助手收到 [task report] 时对照原请求重新判断，保存和投递都带相同的 task_ids。已交付文件不代表已共享。不要重复写入已经收录的资料。
+"""
 
 MIKE_RULE_MD = """# 客厅家庭助手「麦克」（home_agent MCP）
 
@@ -126,17 +137,39 @@ def _toml_str(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _upsert_codex_toml(toml_path: Path, launcher: Path, args: list[str]) -> str:
+def _upsert_codex_toml(toml_path: Path, launcher: Path, args: list[str], *, review: bool = False) -> str:
     section_header = "[mcp_servers.home_agent]"
     block_lines = [
         section_header,
         f"command = {_toml_str(str(launcher))}",
         f"args = [{', '.join(_toml_str(a) for a in args)}]",
         "startup_timeout_sec = 10",
-        "tool_timeout_sec = 30",
+        f"tool_timeout_sec = {45 if review else 30}",
     ]
-    block = "\n".join(block_lines) + "\n"
     existing = toml_path.read_text(encoding="utf-8") if toml_path.is_file() else ""
+    # SuperAgent supplies personal_agent's command/args via Codex -c. Keep the
+    # original tools available except those exposed with a decision by home_agent.
+    start = "# BEGIN home-agent weixin review"
+    end = "# END home-agent weixin review"
+    if start in existing or end in existing:
+        before, _, rest = existing.partition(start + "\n")
+        _, marker, after = rest.partition(end + "\n")
+        if not marker or existing.count(start) != 1 or existing.count(end) != 1:
+            raise ValueError("微信共享判断配置标记异常，请检查工作区配置。")
+        existing = before + after
+    if review:
+        if "personal_agent" in tomllib.loads(existing).get("mcp_servers", {}):
+            raise ValueError("已有自定义 personal_agent 设置，请先核对，未覆盖原配置。")
+        block_lines.extend([
+            f"env_vars = {json.dumps(ACTION_ENV)}",
+            start,
+            "[mcp_servers.personal_agent]",
+            '# SuperAgent overrides the command and args for this instance.',
+            'command = "/usr/bin/false"',
+            f"disabled_tools = {json.dumps(REVIEW_ACTIONS)}",
+            end,
+        ])
+    block = "\n".join(block_lines) + "\n"
     lines = existing.splitlines(keepends=True)
     out: list[str] = []
     skipping = False
@@ -159,7 +192,9 @@ def _upsert_codex_toml(toml_path: Path, launcher: Path, args: list[str]) -> str:
         if out and out[-1].strip():
             out.append("\n")
         out.append(block)
-    return "".join(out)
+    updated = "".join(out)
+    tomllib.loads(updated)
+    return updated
 
 
 _RULES_BEGIN = "<!-- BEGIN home-agent managed rules -->"
@@ -248,7 +283,11 @@ def mount_instance(
         codex_dir = workspace / ".codex"
         toml_file = codex_dir / "config.toml"
         agents_md = workspace / "AGENTS.md"
-        updated_toml = _upsert_codex_toml(toml_file, launcher, mcp_args)
+        review = source == "weixin" and not is_mike
+        if review:
+            mcp_args.append("--weixin-review")
+            rule_text += WEIXIN_REVIEW_RULES
+        updated_toml = _upsert_codex_toml(toml_file, launcher, mcp_args, review=review)
         updated_rules = _upsert_rules(agents_md, rule_text)
         if not dry_run:
             codex_dir.mkdir(parents=True, exist_ok=True)

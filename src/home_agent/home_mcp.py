@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +20,10 @@ from .home_delivery import DEFAULT_OVSA_DIR, HouseholdDispatcher
 from .home_store import DEFAULT_DB_PATH, HouseholdStore, local_now
 from .school_notice import CHANGE_SCHEMA
 from .weather import fetch_weather_forecast
+from .weixin_review import AgentActions, REVIEW_ACTIONS, WeixinReview
 
 SERVER_NAME = "home-mcp"
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.5.0"
 
 FAMILY_NOTE_POLICY = (
     "本人交代共享或家庭用途明确的非敏感资料，提炼摘要保存到麦克的家庭 OpenViking。物品、日程、清单、课表用对应工具。"
@@ -557,6 +559,7 @@ class HomeMcpService:
         room_wait_s: float = 8.0,
         weather_fetcher=fetch_weather_forecast,
         family_notes: FamilyNotes | None = None,
+        actions: AgentActions | None = None,
     ):
         self.store = store
         self.dispatcher = dispatcher
@@ -565,6 +568,9 @@ class HomeMcpService:
         self.room_wait_s = room_wait_s
         self.weather_fetcher = weather_fetcher
         self.family_notes = family_notes or FamilyNotes(dispatcher.ovsa_dir if dispatcher else None)
+        if actions is not None and self.source != "weixin":
+            raise ValueError("仅微信个人助手可启用逐条共享判断。")
+        self.review = WeixinReview(actions, self.family_notes) if actions is not None else None
 
     def _actor_label(self, override: str | None = None) -> tuple[str, str]:
         target = (override or self.actor).strip()
@@ -581,6 +587,11 @@ class HomeMcpService:
 
     def call_tool(self, name: str, raw_args: Any = None) -> str:
         args = _decode_arguments(raw_args)
+        if self.review:
+            if name in REVIEW_ACTIONS:
+                return self.review.call(name, args)
+            if not self.review.allows(name):
+                raise ValueError("后台仅整理，由微信主助手处理家庭资料变更。")
         # School material is also readable and editable through its linked records.
         if name in {
             "save_family_notes", "find_family_notes", "delete_family_note",
@@ -660,18 +671,23 @@ class HomeMcpService:
 
         if name in {"save_family_notes", "find_family_notes", "delete_family_note"}:
             if name == "save_family_notes":
-                if args.keys() - {"shareable", "notes", "school_changes", "member"} or args.get("shareable") is not True:
+                args = dict(args)
+                if args.get("shareable") is not True:
                     raise ValueError("仅接受已核实适合全家共享的脱敏摘要。")
                 if ("school_changes" in args or "member" in args) and not args.get("school_changes"):
                     raise ValueError("请核对学校安排，不要传空变更")
                 # Keep OV and calendar updates in the same order across workers.
                 # Only start the SQLite write transaction after OV readback.
-                with self.family_notes.mutation():
+                review = self.review.saving(args) if self.review else nullcontext()
+                with self.family_notes.mutation(), review as confirmed:
+                    if args.keys() - {"shareable", "notes", "school_changes", "member"}:
+                        raise ValueError("仅接受已核实适合全家共享的脱敏摘要。")
                     self._check_guest_mode()  # A guest may have arrived during the lock wait.
                     changes = None
                     if "school_changes" in args:
                         changes = self.store.prepare_school_changes(args["school_changes"], args.get("member"))
-                    ids = self.family_notes.save(args.get("notes"), added_by=actor_name, source=self.source)
+                    revisions = self.family_notes.save_verified(args.get("notes"), added_by=actor_name, source=self.source)
+                    ids = list(revisions)
                     result = {"ids": ids}
                     summary = f"家庭 OpenViking 已收录 {len(ids)} 条共享资料（含去重）。"
                     if changes is not None:
@@ -685,6 +701,8 @@ class HomeMcpService:
                             ) from exc
                         summary += f"已同步 {len(school['schedule_ids'])} 项学校日程和对应课表安排，无额外推送。"
                         result.update(school)
+                    if confirmed is not None:
+                        confirmed.update(revisions)
                 return _render(summary, result)
             if name == "find_family_notes":
                 if args.keys() - {"category", "query", "note_date", "limit", "offset"}:
@@ -1024,7 +1042,8 @@ def handle_rpc_message(service: HomeMcpService, message: Any) -> dict[str, Any] 
     if method == "ping":
         return {"jsonrpc": "2.0", "id": rid, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+        tools = service.review.tools(TOOLS) if service.review else TOOLS
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}}
     if method == "tools/call":
         params = message.get("params") or {}
         tool_name = params.get("name")
@@ -1112,6 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source", default=os.environ.get("HOME_AGENT_SOURCE"))
     parser.add_argument("--weixin-timeout", type=float, default=25.0)
     parser.add_argument("--no-dispatcher", action="store_true", help="Disable background relay/schedule dispatcher")
+    parser.add_argument("--weixin-review", action="store_true", help="Require per-event decisions on WeChat router actions")
     parser.add_argument("--print-config", action="store_true", help="Print MCP config snippet for agy workspace")
     args = parser.parse_args(argv)
     actor = _infer_actor(args.actor)
@@ -1132,7 +1152,8 @@ def main(argv: list[str] | None = None) -> int:
 
     store = HouseholdStore(args.db)
     dispatcher = HouseholdDispatcher(store, ovsa_dir=args.ovsa_dir, weixin_timeout_s=args.weixin_timeout)
-    service = HomeMcpService(store, dispatcher, actor=actor, source=args.source)
+    service = HomeMcpService(store, dispatcher, actor=actor, source=args.source,
+                             actions=AgentActions() if args.weixin_review else None)
     if not args.no_dispatcher:
         dispatcher.start(interval_s=0.5)
     try:
