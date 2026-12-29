@@ -132,9 +132,11 @@ class LocalAudioTests(unittest.TestCase):
         self.assertTrue(player.speak("测试", threading.Event()))
         self.assertTrue(player.play_pcm(source, 44100, threading.Event()))
         self.assertTrue(player.acknowledge(threading.Event()))
+        self.assertTrue(player.play_pcm(source, 44100, threading.Event(), gain=.85))
         np.testing.assert_allclose(sd.output_streams[0].first_block[:320], 0.2)
         np.testing.assert_allclose(sd.output_streams[1].first_block[:320], 0.1)
         self.assertLessEqual(np.abs(sd.output_streams[2].first_block).max(), 0.02)
+        np.testing.assert_allclose(sd.output_streams[3].first_block[:320], 0.34)
         np.testing.assert_allclose(source, 0.4)
         self.assertEqual(gain.call_count, 3)
 
@@ -188,6 +190,26 @@ class LocalAudioTests(unittest.TestCase):
         finally:
             array_rx.stop()
             mux.close()
+
+    def test_recovery_reopens_only_the_selected_device_and_respects_switches(self):
+        sd = FakeSoundDevice()
+        mux = AudioInputMux(FakeArrayRx(), sd_mod=sd)
+        self.addCleanup(mux.close)
+        self.assertFalse(mux.recover())
+        mux.switch("mac", "MacBook Pro麦克风")
+        first = sd.input_streams[0]
+        self.assertTrue(mux.recover())
+        self.assertTrue(first.closed)
+        self.assertEqual(mux.active_device_name, "MacBook Pro麦克风")
+        factory = mux._input_factory
+
+        def switch_first(*args, **kwargs):
+            mux.switch("array")
+            return factory(*args, **kwargs)
+        mux._input_factory = switch_first
+        self.assertFalse(mux.recover())
+        self.assertEqual(mux.source, "array")
+        self.assertTrue(all(stream.closed for stream in sd.input_streams))
 
     def test_failed_mac_mic_open_preserves_existing_array_input(self):
         sd = FakeSoundDevice(fail_input=True)

@@ -315,13 +315,24 @@ class AudioInputMux:
                     if self._source == "array":
                         self._enqueue(None)
 
+    def recover(self) -> bool:
+        """Reopen only the selected Mac mic, never fall back to a different source."""
+        with self._lock:
+            if self._stop.is_set() or self._source != "mac" or self._mac_stream is None:
+                return False
+            old, device = self._mac_stream, self._mac_device_pref
+        return self._switch("mac", device, replace=old)
+
     def switch(self, source: str, device: str = "") -> None:
+        self._switch(source, device)
+
+    def _switch(self, source: str, device: str, *, replace: MacAudioInput | None = None) -> bool:
         if source not in ("array", "mac"):
             raise ValueError("不支持的收音来源")
         device = device if source == "mac" else ""
         with self._lock:
-            if source == self._source and device == self._mac_device_pref:
-                return
+            if replace is None and source == self._source and device == self._mac_device_pref:
+                return False
         new_stream: MacAudioInput | None = None
         new_stats = StreamStats()
         if source == "mac":
@@ -335,15 +346,21 @@ class AudioInputMux:
 
         old_stream: MacAudioInput | None = None
         with self._lock:
-            old_stream = self._mac_stream
-            self._source = source
-            self._mac_device_pref = device
-            self._mac_stream = new_stream
-            if source == "mac":
-                self._mac_stats = new_stats
-            self._clear_and_signal()
+            # An explicit user switch or shutdown wins over an in-flight repair.
+            changed = not self._stop.is_set() and (replace is None or self._mac_stream is replace)
+            if changed:
+                old_stream = self._mac_stream
+                self._source = source
+                self._mac_device_pref = device
+                self._mac_stream = new_stream
+                if source == "mac":
+                    self._mac_stats = new_stats
+                self._clear_and_signal()
+            else:
+                old_stream = new_stream
         if old_stream is not None:
             old_stream.close()
+        return changed
 
     def frames(self) -> Iterator[AudioFrame | None]:
         self._pump = threading.Thread(target=self._pump_array, name="array-rx-pump", daemon=True)
@@ -422,7 +439,7 @@ class MacPlayer:
         except Exception:
             return 48000
 
-    def play_pcm(self, samples: np.ndarray, sample_rate: int, cancel: threading.Event) -> bool:
+    def play_pcm(self, samples: np.ndarray, sample_rate: int, cancel: threading.Event, *, gain=None) -> bool:
         import math
         from scipy.signal import resample_poly
 
@@ -433,7 +450,7 @@ class MacPlayer:
             unit = math.gcd(rate, sample_rate)
             return np.clip(resample_poly(arr, rate // unit, sample_rate // unit), -1.0, 1.0).astype(np.float32)
 
-        return self._play(cancel, render)
+        return self._play(cancel, render, gain=gain)
 
     def acknowledge(self, cancel: threading.Event) -> bool:
         def tone(rate, _):
@@ -443,7 +460,7 @@ class MacPlayer:
 
         return self._play(cancel, tone)
 
-    def _play(self, cancel: threading.Event, render) -> bool:
+    def _play(self, cancel: threading.Event, render, *, gain=None) -> bool:
         with self._lock:
             if cancel.is_set():
                 return False
@@ -470,7 +487,9 @@ class MacPlayer:
             samples = np.asarray(samples, dtype=np.float32).reshape(-1)
             if not samples.size or not np.isfinite(samples).all():
                 raise PlaybackError("invalid_audio")
-            if self._gain is not None:
+            if gain is not None:
+                samples = samples * gain
+            elif self._gain is not None:
                 samples = samples * self._gain()
             clipped = np.clip(samples, -1.0, 1.0)
             if not np.any(np.abs(clipped) > 1e-5):
@@ -627,15 +646,16 @@ class OutputRouter:
             return self.mac_player.output_rate()
         return self.array_player.output_rate()
 
-    def play_pcm(self, samples: np.ndarray, sample_rate: int, cancel: threading.Event, *, generation=None) -> bool:
+    def play_pcm(self, samples: np.ndarray, sample_rate: int, cancel: threading.Event, *,
+                 generation=None, gain=None) -> bool:
         with self._lock:
             if generation is not None and generation != self._generation:
                 return False
             mode = self._mode
             array_gen = self.array_player.generation
         if mode == "mac":
-            return self.mac_player.play_pcm(samples, sample_rate, cancel)
-        return self.array_player.play_pcm(samples, sample_rate, cancel, generation=array_gen)
+            return self.mac_player.play_pcm(samples, sample_rate, cancel, gain=gain)
+        return self.array_player.play_pcm(samples, sample_rate, cancel, generation=array_gen, gain=gain)
 
     def acknowledge(self, cancel: threading.Event, *, generation=None) -> bool:
         with self._lock:

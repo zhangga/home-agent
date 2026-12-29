@@ -34,6 +34,8 @@ _OUTPUT_DEFAULTS = {
     "night_whisper_end": "07:30",
     "night_whisper_scale": "0.55",
     "notice_chime_enabled": "1",
+    "alarm_volume": str(DEFAULT_OUTPUT_VOLUME),
+    "alarm_gradual": "1",
 }
 
 VALID_ROLES = frozenset({"parent", "adult", "child"})
@@ -147,6 +149,52 @@ CREATE TABLE IF NOT EXISTS household_state (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS local_timers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('timer', 'alarm')),
+    label TEXT NOT NULL DEFAULT '',
+    fire_at REAL NOT NULL,
+    duration_s INTEGER NOT NULL
+);
+
+-- The scheduler moves a due job here before handing it to the speaker.
+-- No label, spoken text, or personal data survives in a playback receipt.
+CREATE TABLE IF NOT EXISTS ring_receipts (
+    timer_id INTEGER NOT NULL,
+    fire_at REAL NOT NULL,
+    kind TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    result TEXT NOT NULL DEFAULT 'pending',
+    PRIMARY KEY(timer_id, fire_at)
+);
+
+CREATE TABLE IF NOT EXISTS health_target (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL,
+    binding TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS revoke_health_target
+AFTER UPDATE OF instance_id, role ON members
+WHEN OLD.instance_id IS NOT NEW.instance_id OR NEW.role NOT IN ('parent', 'adult')
+BEGIN
+    DELETE FROM health_target WHERE member_id = OLD.id;
+END;
+
+CREATE TABLE IF NOT EXISTS health_incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    faults TEXT NOT NULL,
+    repaired_at REAL,
+    recovered_at REAL,
+    binding TEXT,
+    alerted_at REAL,
+    alert TEXT,
+    recovery TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_health_active ON health_incidents((1)) WHERE recovered_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS course_entries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -499,6 +547,8 @@ class HouseholdStore:
             "night_whisper_end": end,
             "night_whisper_scale": scale,
             "notice_chime_enabled": values["notice_chime_enabled"] == "1",
+            "alarm_volume": float(values["alarm_volume"]),
+            "alarm_gradual": values["alarm_gradual"] == "1",
             "night_whisper_active": active,
             "effective_volume": round(volume * scale, 4) if active else volume,
         }
@@ -515,14 +565,14 @@ class HouseholdStore:
             # Keep local speech available without a sudden jump to full volume.
             return 0.1
 
-    def update_output_settings(self, changes: dict, *, step: int = 0) -> dict[str, Any]:
+    def update_output_settings(self, changes: dict, *, step: int = 0, alarm: bool = False) -> dict[str, Any]:
         """Patch only the requested controls. Serialize relative voice steps with slider writes."""
         if (not isinstance(changes, dict) or changes.keys() - _OUTPUT_DEFAULTS.keys()
                 or (not changes and not step) or (step and changes) or step not in (-1, 0, 1)):
             raise ValueError("请提供有效的音量或提示音设置。")
         updates = {}
         for key, value in changes.items():
-            if key.endswith("_enabled"):
+            if key.endswith("_enabled") or key == "alarm_gradual":
                 if type(value) is not bool:
                     raise ValueError("请提供有效的开关状态。")
                 updates[key] = "1" if value else "0"
@@ -536,8 +586,9 @@ class HouseholdStore:
             conn.execute("BEGIN IMMEDIATE")
             now = local_now()
             if step:
-                current = self._output_settings(conn, now)["output_volume"]
-                updates["output_volume"] = str(max(0.2, min(1.0, round(current + step * 0.1, 2))))
+                target = "alarm_volume" if alarm else "output_volume"
+                current = self._output_settings(conn, now)[target]
+                updates[target] = str(max(0.2, min(1.0, round(current + step * 0.1, 2))))
             conn.executemany(
                 """INSERT INTO household_state(key,value,updated_at) VALUES (?,?,?)
                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",

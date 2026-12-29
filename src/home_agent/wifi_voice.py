@@ -239,7 +239,7 @@ class ResidentPlayer:
         with self._lock:
             return int(self._rate or 16000)
 
-    def play_pcm(self, samples, sample_rate, cancel, *, generation=None):
+    def play_pcm(self, samples, sample_rate, cancel, *, generation=None, gain=None):
         import math
         from scipy.signal import resample_poly
 
@@ -250,7 +250,7 @@ class ResidentPlayer:
             unit = math.gcd(rate, sample_rate)
             return np.clip(resample_poly(arr, rate // unit, sample_rate // unit), -1.0, 1.0).astype(np.float32)
 
-        return self._play(cancel, generation, render)
+        return self._play(cancel, generation, render, gain=gain)
 
     def acknowledge(self, cancel, *, generation=None):
         """Brief local earcon, shorter than the speech detector's minimum duration."""
@@ -261,7 +261,7 @@ class ResidentPlayer:
 
         return self._play(cancel, generation, tone)
 
-    def _play(self, cancel, generation, render):
+    def _play(self, cancel, generation, render, *, gain=None):
         with self._lock:
             if (cancel.is_set() or not self._ready()
                     or (generation is not None and generation != self.generation)):
@@ -290,7 +290,9 @@ class ResidentPlayer:
                 raise PlaybackError("invalid_audio")
             # Send mono at the array clock. GPIO44 feeds both stereo slots
             # and the XVF3800 echo reference, independent of the selected mic.
-            if self._gain is not None:
+            if gain is not None:
+                samples = samples * gain
+            elif self._gain is not None:
                 samples = samples * self._gain()
             pcm = np.rint(np.clip(samples, -1, 1) * 32767).astype("<i2")
             blocks = np.pad(pcm, (0, -pcm.size % FRAMES)).reshape(-1, FRAMES)

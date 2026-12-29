@@ -1,0 +1,233 @@
+.timers {
+  container-type: inline-size;
+  margin-top: 22px;
+  padding: 0 26px;
+}
+.timer-head, .timer-head h2 button, .timer-summary, .timer-label, .timer-actions,
+.timer-time, .timer-duration, .timer-duration label, .timer-step, .timer-sound,
+.timer-sound label, .timer-sound div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.timer-head {
+  min-height: 78px;
+  gap: 18px;
+}
+.timer-head h2, .timer-head button {
+  flex: none;
+}
+.timer-head h2 button {
+  padding: 8px 0;
+}
+.timer-head h2 button:hover, .timer-head svg, .timer-sound strong, .timer-sound svg, .timer-label svg {
+  color: var(--green);
+}
+.timer-head h2 svg:last-child {
+  transition: transform .2s;
+}
+.timer-head h2 button[aria-expanded=true] svg:last-child {
+  transform: rotate(180deg);
+}
+.timer-summary {
+  flex: 1;
+  min-width: 0;
+  color: #5c7067;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.timer-summary span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.timer-digits {
+  flex: none;
+  font: 600 22px/1.25 'Avenir Next', sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: var(--green);
+}
+.timer-summary .timer-digits {
+  font-size: 16px;
+}
+.timers > small, .timers > .warnline {
+  margin: 0 0 16px;
+}
+.timer-form, .timer-row, .timer-sound {
+  border-top: 1px solid var(--line);
+  padding: 18px 0;
+}
+.timer-form fieldset, .timer-row {
+  display: grid;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+}
+.timer-form fieldset {
+  grid-template-columns: 184px 238px minmax(0, 1fr) auto;
+}
+.timers input:not([type=range]), .timer-step select {
+  padding: 0 11px;
+  height: 44px;
+  font-size: 15px;
+  border-radius: 10px;
+}
+.timer-time, .timer-duration label {
+  font-size: 14px;
+  white-space: nowrap;
+  color: var(--muted);
+  min-width: 0;
+}
+.timer-duration label {
+  flex: 1;
+  gap: 6px;
+}
+.timer-step input[type=number], .timer-duration input[type=number] {
+  padding: 0 4px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  appearance: textfield;
+}
+.timers input[type=number]::-webkit-inner-spin-button {
+  appearance: none;
+}
+.timer-row {
+  grid-template-columns: minmax(0,1fr) 148px auto;
+}
+.timer-label {
+  gap: 15px;
+  overflow-wrap: anywhere;
+}
+.timer-label small {
+  margin-top: 1px;
+}
+.timer-row.ringing > strong, .ringing .timer-label svg {
+  color: #a75220;
+}
+.timer-step {
+  gap: 0;
+  border: 1px solid #d6dfd7;
+  border-radius: 10px;
+}
+.timer-step input[type=number], .timer-step select {
+  height: 35px;
+  border: 0;
+  background: transparent;
+  font-size: 14px;
+}
+.timer-step input[type=number] {
+  width: 54px;
+}
+.timer-step select {
+  color: #536b60;
+  border-left: 1px solid var(--line);
+  border-radius: 0 10px 10px 0;
+  padding: 0 5px;
+}
+.timer-actions > .link {
+  margin-inline-start: 6px;
+  min-height: 37px;
+}
+.timer-sound {
+  gap: 18px;
+  flex-wrap: wrap;
+  font-size: 14px;
+}
+.timer-sound input[type=range] {
+  width: min(24%, 240px);
+  border: 0;
+  accent-color: var(--green);
+  cursor: pointer;
+  padding: 0;
+}
+.timer-sound small {
+  margin: 0 0 0 auto;
+}
+@container (max-width: 820px) {
+  .timer-form fieldset {
+    grid-template-columns: minmax(0,1fr) minmax(0,1fr);
+  }
+  .timer-row {
+    grid-template-columns: minmax(0,1fr) auto;
+  }
+  .timer-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  .timer-sound small {
+    width: 100%;
+    margin-top: -8px;
+  }
+  .timer-sound input[type=range] {
+    flex: 1;
+  }
+}
+@media (max-width: 760px) {
+  .timers {
+    margin-top: 15px;
+    padding: 0 18px;
+  }
+}
+@container (max-width: 560px) {
+  .timer-head {
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 14px 0;
+  }
+  .timer-head h2 {
+    font-size: 16px;
+  }
+  .timer-head h2 button {
+    gap: 6px;
+  }
+  .timer-head .btn.small {
+    margin-left: auto;
+    padding: 0 10px;
+    gap: 4px;
+  }
+  .timer-summary {
+    flex: auto;
+    width: 100%;
+    order: 1;
+    font-size: 13px;
+  }
+  .timer-form fieldset {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .timer-label {
+    gap: 6px;
+  }
+  .timer-label small {
+    font-size: 12px;
+  }
+  .timer-digits {
+    font-size: 18px;
+  }
+  .timer-actions {
+    justify-content: start;
+    gap: 6px;
+  }
+  .timer-actions .btn.small {
+    padding: 0 10px;
+  }
+  .timer-sound {
+    gap: 12px;
+  }
+  .timer-sound div, .timer-sound small {
+    width: 100%;
+    margin: 0;
+    justify-content: space-between;
+  }
+}
+@container (max-width: 340px) {
+  .timer-label svg {
+    display: none;
+  }
+  .timer-actions .btn.small {
+    padding: 0 7px;
+  }
+  .timer-actions > .link {
+    margin: 0;
+  }
+}

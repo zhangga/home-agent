@@ -135,6 +135,16 @@ class SpokenTransitionTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertTrue(condition())
 
+    def test_health_probe_reconnects_an_idle_unresponsive_bridge(self):
+        self.assertTrue(self.bridge.probe())
+        generation = self.bridge.playback_session()[0]
+        with patch.object(self.bridge, "_send", return_value=True):
+            self.assertFalse(self.bridge.probe(timeout=.1))
+        self.assertTrue(self.bridge.recover())
+        self.wait_for(lambda: self.bridge.connected and self.bridge.playback_session()[0] > generation, timeout=4)
+        self.assertTrue(self.bridge.probe())
+        self.assertFalse(self.bridge.recover())
+
     def test_announcement_send_delay_does_not_disable_wake_or_confirm_failed_audio(self):
         with patch.object(self.player, "speak", side_effect=[PlaybackError("send_late"), True]), \
                 patch("builtins.print") as output:
@@ -432,6 +442,8 @@ class SpokenTransitionTest(unittest.TestCase):
         self.assertEqual(self.wake.snapshot(False)["state"], "thinking")
         self.say("麦克")
         self.wait_for(lambda: self.player.spoken and self.wake.snapshot(False)["state"] == "waiting")
+        # Local acknowledgement can finish before cancel crosses the Unix socket.
+        self.wait_for(lambda: self.mid in self.connector._cancelled_ids)
         self.assertTrue(self.reply("迟到的答案。")["dropped"])
         self.say("停")
         self.assertEqual(self.wake.snapshot(False)["state"], "ready")
@@ -440,6 +452,29 @@ class SpokenTransitionTest(unittest.TestCase):
                                            "明天要带伞吗？", None))
         self.assertEqual(self.player.spoken, ["我在。"])
         self.assertEqual(len(self.events.getvalue().splitlines()), 1)
+
+    def test_late_reply_cannot_play_while_remote_cancel_is_in_flight(self):
+        self.ask()
+        entered, release = threading.Event(), threading.Event()
+        handle = self.connector._handle_client_line
+
+        def hold_cancel(conn, line):
+            if json.loads(line).get("type") == "cancel":
+                entered.set()
+                release.wait(3)
+            handle(conn, line)
+
+        with patch.object(self.connector, "_handle_client_line", side_effect=hold_cancel):
+            try:
+                self.say("麦克")
+                self.assertTrue(entered.wait(2))
+                self.assertNotIn(self.mid, self.bridge._turns)
+                self.assertFalse(self.reply("迟到的答案。").get("dropped"))
+                self.wait_for(lambda: self.wake.snapshot(False)["state"] == "waiting")
+            finally:
+                release.set()
+        self.assertTrue(self.bridge.probe())  # read through the reply and cancel frames
+        self.assertEqual(self.player.spoken, ["我在。"])
 
     def test_new_question_can_repeat_previous_answer_but_not_delayed_ack_echo(self):
         self.ask()

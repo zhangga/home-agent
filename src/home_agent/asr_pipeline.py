@@ -54,6 +54,7 @@ def _asr_and_sync_worker(
     stats = runtime.capture if runtime is not None else None
     while True:
         if runtime is not None:
+            runtime.asr_heartbeat = time.monotonic()
             runtime.apply_pending()
             if asr is not runtime.manager.engine:
                 asr = runtime.manager.engine
@@ -301,12 +302,23 @@ def main() -> None:
     print("[separation] disabled", flush=True)
 
     job_queue: queue.Queue[UtteranceJob | None] = queue.Queue(maxsize=16)
-    worker = threading.Thread(
-        target=_asr_and_sync_worker,
-        args=(job_queue, None if runtime else asr, None, hotwords, args.speaker, gate, runtime),
-        daemon=True,
-    )
-    worker.start()
+    def start_worker(engine):
+        thread = threading.Thread(
+            target=_asr_and_sync_worker,
+            args=(job_queue, engine, None, hotwords, args.speaker, gate, runtime),
+            name="home-asr", daemon=True,
+        )
+        thread.start()
+        return thread
+
+    def restart_worker():
+        nonlocal worker
+        if stop_event.is_set() or worker.is_alive():
+            return False
+        worker = start_worker(None)
+        return True
+
+    worker = start_worker(None if runtime else asr)
     del asr
 
     disconnected = threading.Event()
@@ -353,6 +365,7 @@ def main() -> None:
                     warmup=runtime.tts.prepare,
                     stats=runtime.capture,
                     on_ambient=auto_capture.observe_ambient,
+                    suspended=runtime._wake_suspended,
                 )
                 voice_bridge.on_announce = resident.enqueue_announcement
                 voice_bridge.start()
@@ -365,6 +378,8 @@ def main() -> None:
                 dispatcher.start(interval_s=0.5)
                 services.callback(dispatcher.stop)
                 runtime.attach_wake(resident)
+                health = runtime.start_health(lambda: worker.is_alive(), restart_worker)
+                services.callback(health.close)
                 admin = start_admin(runtime, args.admin_port, store=home_store)
                 print(f"[HOMEAGENT] Standard voice bridge -> {voice_bridge.socket_path}", flush=True)
                 print(f"[ADMIN] http://127.0.0.1:{admin.port}/", flush=True)

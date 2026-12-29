@@ -92,6 +92,7 @@ class HomeVoiceBridge:
         self._connected = False
         self._ready = False
         self._connection_id = 0
+        self._failed_probe: int | None = None
         self._stopping = threading.Event()
         self._turns: dict[str, VoiceTurnStream] = {}
         self._control_waiters: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
@@ -131,6 +132,10 @@ class HomeVoiceBridge:
             waiters = list(self._control_waiters.values())
             self._control_waiters.clear()
         if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 sock.close()
             except OSError:
@@ -312,25 +317,53 @@ class HomeVoiceBridge:
             turn._push(None)
         self._send({"type": "cancel", "id": turn_id})
 
-    def get_session_status(self, *, timeout: float = 2.0) -> dict[str, Any]:
-        """Request fresh session stats (including SuperAgent inputTokens/epoch) from the connector."""
+    def _request_session(self, timeout: float) -> dict[str, Any] | None:
         req_id = f"stat-{secrets.token_hex(6)}"
         ev = threading.Event()
         box: dict[str, Any] = {}
         with self._lock:
             if not (self._connected and self._ready):
-                return dict(self._session_info)
+                return None
             self._control_waiters[req_id] = (ev, box)
-        if not self._send({"type": "session_status", "id": req_id}):
+        if not self._send({"type": "session_status", "id": req_id}) or not ev.wait(timeout=max(0.1, timeout)):
             with self._lock:
                 self._control_waiters.pop(req_id, None)
-            return self.cached_session()
-        if not ev.wait(timeout=max(0.1, timeout)):
-            with self._lock:
-                self._control_waiters.pop(req_id, None)
-            return self.cached_session()
+            return None
         session = box.get("session")
-        return dict(session) if isinstance(session, dict) else self.cached_session()
+        return dict(session) if isinstance(session, dict) else None
+
+    def get_session_status(self, *, timeout: float = 2.0) -> dict[str, Any]:
+        """Request fresh session stats (including SuperAgent inputTokens/epoch) from the connector."""
+        session = self._request_session(timeout)
+        return session if session is not None else self.cached_session()
+
+    def probe(self, *, timeout: float = .6) -> bool:
+        """A cached session must never count as proof that a connection is alive."""
+        with self._lock:
+            generation = self._connection_id
+        fresh = self._request_session(timeout) is not None
+        with self._lock:
+            if generation != self._connection_id:
+                return False
+            self._failed_probe = None if fresh else generation
+            return fresh and self._connected and self._ready
+
+    def recover(self) -> bool:
+        """Wake the existing reconnect loop, without tearing down a new or busy socket."""
+        with self._lock:
+            if self._stopping.is_set():
+                return False
+            if self._thread and self._thread.is_alive():
+                if (self._failed_probe != self._connection_id or self._sock is None
+                        or self._turns or self._control_waiters):
+                    return False
+                try:
+                    self._sock.shutdown(socket.SHUT_RDWR)
+                    return True
+                except OSError:
+                    return False
+        self.start()
+        return True
 
     def reset_session(
         self,

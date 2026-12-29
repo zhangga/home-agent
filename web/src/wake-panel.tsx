@@ -274,7 +274,7 @@ export function WakePanel({
           <span className={'badge ' + (offline ? 'quiet' : agent.ready ? '' : 'warn')}>
             <i />{offline ? '状态未知' : agent.ready ? '已就绪' : '未连接'}
           </span>
-          {!!wake?.activeTimers && <span className="badge quiet">进行中倒计时 {wake.activeTimers}</span>}
+          {!!wake?.activeTimers && <a className="badge quiet" href="#home">计时器与闹钟共 {wake.activeTimers} 个</a>}
         </div>}
         {!editing && error && <p className="warnline" role="alert">{error}</p>}
         {wake && <div className="qa-names">
@@ -298,7 +298,8 @@ export function WakePanel({
           <ul>
             <li>调节播报声音可以说“{name || '麦克'}，小声一点”“音量调到百分之六十”或“恢复默认音量”。</li>
             <li>没听清时说“再说一遍”。三分钟内可以重听上一轮回答，超过追问时间先叫名字。</li>
-            <li>本地快指令：{name || '麦克'}，倒计时 8 分钟 / 5 分钟后叫我关火 / 现在几点了 / 停</li>
+            <li>报时或倒计时可以说“{name || '麦克'}，现在几点了”“倒计时 8 分钟”“5 分钟后叫我关火”“再加两分钟”。</li>
+            <li>设闹钟可以说“{name || '麦克'}，明早六点半叫我”。响铃时直接说“停”或“再睡五分钟”。在<a className="underline" href="#home">总览</a>可查看和调整。</li>
             <li>任意物品位置：{name || '麦克'}，记一下孩子医保卡在主卧床头柜 / 医保卡在哪儿？</li>
             <li>共享清单：{name || '麦克'}，买菜清单加一盒牛奶 / 买菜清单有什么，顺便发我微信</li>
             <li>5 秒可取消传话：{name || '麦克'}，告诉妈妈今晚不用做饭了（5 秒内喊“取消”立即撤回）</li>

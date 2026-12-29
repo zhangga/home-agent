@@ -230,6 +230,70 @@ def _household_routes(
             raise RuntimeError("家庭事实库尚未启用。")
         return store
 
+    def room_health_status(update: dict | None):
+        watch = getattr(runtime, "health", None)
+        if watch is None:
+            raise RuntimeError("自检尚未启动。")
+        if update is not None:
+            if update == {"action": "check"}:
+                watch.check()
+            elif update.keys() == {"action", "member_id"} and update["action"] == "notifications":
+                watch.delivery.configure(update["member_id"])
+            else:
+                raise ValueError("请提供有效的自检或通知设置。")
+        return watch.snapshot()
+
+    @app.api_route("/api/health/room", methods=["GET", "POST"])
+    async def room_health(request: Request):
+        update = None
+        if request.method == "POST":
+            update = await _payload(request)
+            if not update:
+                return JSONResponse({"error": "请提供自检或通知设置。"}, status_code=400)
+        try:
+            return await asyncio.to_thread(room_health_status, update)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (RuntimeError, OSError, sqlite3.Error):
+            return JSONResponse({"error": "暂时无法核对自检状态或通知设置。"}, status_code=503)
+
+    def timer_status(update: dict | None):
+        db = need_store()
+        if runtime is None:
+            raise RuntimeError("语音服务尚未就绪。")
+        timers, enabled = runtime.timer_manager()
+        guest = db.get_state()["guest_mode"]
+        if update is not None:
+            action = update.get("action")
+            if action == "settings":
+                changes = {k: v for k, v in update.items() if k != "action"}
+                if not changes or changes.keys() - {"alarm_volume", "alarm_gradual"}:
+                    raise ValueError("请提供有效的响铃设置。")
+                db.update_output_settings(changes)
+            else:
+                if action in ("create", "snooze", "adjust") and (guest or not enabled):
+                    raise ValueError("请先退出访客模式、开启常驻唤醒并确认音箱已就绪。")
+                timers.apply(update)
+        output = db.get_output_settings()
+        return {
+            "items": timers.snapshot(), "enabled": enabled, "guest_mode": guest,
+            "alarm_volume": output["alarm_volume"], "alarm_gradual": output["alarm_gradual"],
+        }
+
+    @app.api_route("/api/timers", methods=["GET", "POST"])
+    async def local_timers(request: Request):
+        update = None
+        if request.method == "POST":
+            update = await _payload(request)
+            if not update:
+                return JSONResponse({"error": "请提供有效的计时操作。"}, status_code=400)
+        try:
+            return await asyncio.to_thread(timer_status, update)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (RuntimeError, OSError, sqlite3.Error):
+            return JSONResponse({"error": "计时器暂不可用，请刷新页面核对。"}, status_code=503)
+
     @app.api_route("/api/tts/output", methods=["GET", "PUT"])
     async def speech_output(request: Request):
         try:

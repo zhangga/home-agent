@@ -144,6 +144,10 @@ class WakeTurn:
     def starts_with_wake(self, text: str) -> bool:
         return bool(self._prefix_end(text))
 
+    def without_wake_name(self, text: str) -> str:
+        """Inspect a ringing command without starting a new conversation."""
+        return text[self._prefix_end(text):].lstrip(" \t\n，。！？：、…,.!?:")
+
     def _start(self, question, member, now):
         self._speaker = member
         self._current = threading.Event()

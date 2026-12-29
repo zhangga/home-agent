@@ -23,7 +23,7 @@ def admin_agents(ovsa_dir: Path) -> dict[str, dict]:
         return {}
 
 
-def _live_router(port: int) -> dict:
+def _read_ready(port: int) -> dict:
     # Use only the configured local port. Do not forward requests to proxies or redirects.
     conn = HTTPConnection("127.0.0.1", port, timeout=0.4)
     try:
@@ -38,6 +38,23 @@ def _live_router(port: int) -> dict:
         conn.close()
     if not isinstance(payload, dict):
         return {}
+    return payload
+
+
+def connector_ready(agent: dict, channel: str) -> bool:
+    """Verify live connector state, never the presence of an instance in config."""
+    port = agent.get("port")
+    if type(port) is not int or not 1024 <= port <= 65535:
+        return False
+    body = _read_ready(port)
+    connectors = body.get("connectors")
+    entry = connectors.get(channel) if isinstance(connectors, dict) else None
+    return (body.get("status") in ("ready", "degraded") and isinstance(entry, dict)
+            and entry.get("running") is True)
+
+
+def _live_router(port: int) -> dict:
+    payload = _read_ready(port)
     connectors = payload.get("connectors")
     if isinstance(connectors, dict) and "home-voice" not in connectors:
         return {}

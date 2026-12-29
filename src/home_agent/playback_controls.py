@@ -28,6 +28,7 @@ _TARGETS = tuple(noun + verb for noun in ("音量", "声音") for verb in ("调�
 class PlaybackCommand:
     action: str
     value: int = 0
+    alarm: bool = False
 
 
 def playback_command(text: str, *, volume_context: bool = False) -> PlaybackCommand | None:
@@ -40,34 +41,44 @@ def playback_command(text: str, *, volume_context: bool = False) -> PlaybackComm
     if volume_context and words in ("大一点", "小一点", "再大一点", "再小一点"):
         return PlaybackCommand("step", 1 if "大" in words else -1)
     words = words.removeprefix("把")
+    for name in ("闹钟", "响铃"):
+        if words.startswith(name):
+            return _volume_command(words[len(name):].removeprefix("的"), alarm=True)
+    return _volume_command(words, alarm=False)
+
+
+def _volume_command(words: str, *, alarm: bool) -> PlaybackCommand | None:
     if words in _STEPS:
-        return PlaybackCommand("step", _STEPS[words])
+        return PlaybackCommand("step", _STEPS[words], alarm)
     if words in ("恢复默认音量", "音量恢复默认", "音量恢复默认值", "恢复默认声音"):
-        return PlaybackCommand("volume", round(DEFAULT_OUTPUT_VOLUME * 100))
+        return PlaybackCommand("volume", round(DEFAULT_OUTPUT_VOLUME * 100), alarm)
     if words in ("音量多少", "现在音量多少", "现在音量是多少", "音量是多少"):
-        return PlaybackCommand("query")
+        return PlaybackCommand("query", alarm=alarm)
     for prefix in _TARGETS:
         if not words.startswith(prefix):
             continue
         number = words[len(prefix):].removeprefix("百分之").removesuffix("%")
         if number.isdecimal() and len(number) <= 3:
-            return PlaybackCommand("volume", int(number))
+            return PlaybackCommand("volume", int(number), alarm)
         if number == "一百" or (1 <= len(number) <= 3 and all(n in "零一二两三四五六七八九十" for n in number)):
             value = parse_cn_number(number)
             if value is not None:
-                return PlaybackCommand("volume", int(value))
+                return PlaybackCommand("volume", int(value), alarm)
         break
     return None
 
 
 def adjust_volume(store: HouseholdStore, command: PlaybackCommand) -> str:
     if command.action == "step":
-        settings = store.update_output_settings({}, step=command.value)
+        settings = store.update_output_settings({}, step=command.value, alarm=command.alarm)
     elif command.action == "volume":
         if not 20 <= command.value <= 100:
             return "音量可以设在百分之二十到百分之一百之间。"
-        settings = store.update_output_settings({"output_volume": command.value / 100})
+        key = "alarm_volume" if command.alarm else "output_volume"
+        settings = store.update_output_settings({key: command.value / 100})
     else:
         settings = store.get_output_settings()
+    if command.alarm:
+        return f"响铃音量百分之{round(settings['alarm_volume'] * 100)}。"
     suffix = "，夜间轻声中" if settings["night_whisper_active"] else ""
     return f"音量百分之{round(settings['output_volume'] * 100)}{suffix}。"

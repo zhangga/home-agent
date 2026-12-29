@@ -4,6 +4,7 @@ import json
 import math
 import os
 import tempfile
+import threading
 import time
 from ipaddress import IPv4Network
 from itertools import cycle
@@ -16,8 +17,10 @@ import numpy as np
 from home_agent.admin_runtime import AdminRuntime
 from home_agent.admin_web import create_app, phone_app, start_admin
 from home_agent.auto_capture import AutoCaptureWorker, empty_extraction
+from home_agent.health_watch import CHECKS, HealthWatch
 from home_agent.home_store import HouseholdStore
 from home_agent.local_audio import AudioRouter
+from home_agent.local_timer import LocalTimerManager
 from home_agent.wifi_tls import WifiNetwork
 from home_agent.speech_stream import UtteranceJob
 from home_agent.voice_session import VoiceSession
@@ -128,6 +131,18 @@ with (
     store.upsert_member("dad", "小舟", role="parent", aliases=["爸爸"], instance_id="alice", voice_id="A")
     store.upsert_member("kid", "小米", role="child", aliases=["宝宝"], voice_id="B")
     rt = AdminRuntime(Manager(), ov_connected=True, voice_factory=SimulatedVoice)
+    # Run the real local scheduler without a speaker, voice bridge or live data.
+    def ring(timer):
+        end = threading.Timer(15, timers.finish, args=(timer,))
+        end.daemon = True
+        end.start()
+
+    timers = LocalTimerManager(store=store, on_ring=ring)
+    rt.timer_manager = lambda: (timers, not rt._wake_suspended())
+    rt.health = HealthWatch(store, lambda: dict.fromkeys(CHECKS, True), repair=lambda _: False,
+                            enabled=lambda: not rt._wake_suspended(), ovsa_dir=ovsa_dir)
+    rt.health.check()
+    rt.health.start()
     fake_ov = SimpleNamespace(
         read_memories=lambda uris: {},
         write_memory=lambda rec_id, **kw: f"viking://user/family.test/memories/{kw['category']}/auto-capture/{rec_id}.md",
@@ -166,3 +181,5 @@ with (
             time.sleep(.05)
     finally:
         srv.stop()
+        rt.health.close()
+        timers.close()
