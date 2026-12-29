@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import {
   householdApi,
+  type CourseBreak,
   type CourseDayOverride,
   type CourseEntry,
   type DailyCoursePlan,
@@ -47,6 +48,34 @@ function calendarBadge(plan: DailyCoursePlan): { text: string; cls: string } {
   if (kind === 'adjusted_workday') return { text: `法定调休上课日 · ${holiday_name}`, cls: 'warn' }
   if (kind === 'weekend') return { text: '周末', cls: 'quiet' }
   return { text: '工作日', cls: 'ok' }
+}
+
+function ResumeCourseForm({ item, member, busy, save }: {
+  item: CourseBreak
+  member: string
+  busy: boolean
+  save: (date: string) => void
+}) {
+  const [date, setDate] = useState('')
+  const firstDay = new Date(item.start_date)
+  firstDay.setUTCDate(firstDay.getUTCDate() + 1)
+  return (
+    <form className="hh-form mt-2" onSubmit={e => { e.preventDefault(); save(date) }}>
+      <input
+        type="date"
+        aria-label={`${item.title}复课日期 · ${member}`}
+        min={firstDay.toISOString().slice(0, 10)}
+        value={date}
+        required
+        disabled={busy}
+        onChange={e => setDate(e.target.value)}
+      />
+      <button type="submit" className="btn secondary small" aria-label={`设置复课日期 · ${member}`}
+        disabled={busy || !date || date <= item.start_date}>
+        设置复课日期
+      </button>
+    </form>
+  )
 }
 
 function PreviewCard({
@@ -127,11 +156,13 @@ export function TimetablePanel({
   members,
   busy,
   run,
+  removeItem,
 }: {
   timetable: TimetableSnapshot
   members: HouseholdMember[]
   busy: boolean
   run: (action: () => Promise<unknown>) => Promise<void>
+  removeItem: (source: string | undefined, label: string, action: () => Promise<unknown>) => void
 }) {
   const settings = timetable.settings
   const defaultChild = useMemo(() => {
@@ -263,6 +294,10 @@ export function TimetablePanel({
     for (const m of members) map.set(m.id, m.name)
     return map
   }, [members])
+
+  function memberName(id: string) {
+    return id ? memberNameById.get(id) ?? id : '全家'
+  }
 
   const coursesByDay = useMemo(() => {
     const grouped = new Map<number, CourseEntry[]>()
@@ -638,20 +673,34 @@ export function TimetablePanel({
                 <div className="hh-row" key={b.id}>
                   <div className="hh-row-main">
                     <strong>{b.title}</strong>
+                    <span className="hh-tag ml-1">{memberName(b.member_id)}</span>
                     <div className="hh-meta">
-                      <span>{b.start_date} 至 {b.end_date}</span>
+                      <span>{b.end_date ? `${b.start_date} 至 ${b.end_date}` : `${b.start_date} 起，复课日期待通知`}</span>
+                      {b.source === 'school_notice' && <span className="hh-tag">学校通知同步</span>}
                       {b.pause_school && <span className="hh-tag quiet">停校内课</span>}
                       <span className={`hh-tag ${b.pause_extracurricular ? 'warn' : 'ok'}`}>
                         {b.pause_extracurricular ? '同停兴趣班' : '兴趣班照常'}
                       </span>
                     </div>
+                    {!b.end_date && (
+                      <>
+                        <p className="tt-subcopy">校内课将持续暂停。收到复课通知后，请选择恢复上课的第一天。</p>
+                        <ResumeCourseForm
+                          item={b}
+                          member={memberName(b.member_id)}
+                          busy={busy}
+                          save={date => void run(() => householdApi.resumeCourseBreak(b.id, date))}
+                        />
+                      </>
+                    )}
                   </div>
                   <button
                     type="button"
                     className="icon"
-                    aria-label={`删除假期 ${b.title}`}
+                    aria-label={`删除假期 ${b.title} · ${memberName(b.member_id)}`}
                     disabled={busy}
-                    onClick={() => void run(() => householdApi.deleteCourseBreak(b.id))}
+                    onClick={() => removeItem(b.source, `${memberName(b.member_id)} · ${b.start_date} 起 · ${b.title}`,
+                      () => householdApi.deleteCourseBreak(b.id))}
                   >
                     <Trash2 size={15} />
                   </button>
@@ -733,7 +782,9 @@ export function TimetablePanel({
                 <div className="hh-row" key={ov.id}>
                   <div className="hh-row-main">
                     <strong>{ov.target_date}</strong>{' '}
+                    <span className="hh-tag">{memberName(ov.member_id)}</span>{' '}
                     <span className="hh-tag">{OVERRIDE_KIND_LABELS[ov.kind] || ov.kind}</span>
+                    {ov.source === 'school_notice' && <span className="hh-tag ml-1">学校通知同步</span>}
                     {ov.use_weekday_zh && (
                       <span className="hh-tag ok ml-1">按{ov.use_weekday_zh}课表</span>
                     )}
@@ -742,9 +793,10 @@ export function TimetablePanel({
                   <button
                     type="button"
                     className="icon"
-                    aria-label={`删除单日安排 ${ov.target_date}`}
+                    aria-label={`删除单日安排 ${ov.target_date} · ${memberName(ov.member_id)}`}
                     disabled={busy}
-                    onClick={() => void run(() => householdApi.deleteCourseOverride(ov.id))}
+                    onClick={() => removeItem(ov.source, `${memberName(ov.member_id)} · ${ov.target_date} · ${ov.extra_note || OVERRIDE_KIND_LABELS[ov.kind]}`,
+                      () => householdApi.deleteCourseOverride(ov.id))}
                   >
                     <Trash2 size={15} />
                   </button>

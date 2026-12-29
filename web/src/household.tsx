@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Bell,
   BellRing,
+  BookOpen,
   CalendarDays,
   Check,
   CheckCircle2,
@@ -20,7 +21,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { onPhone } from './api'
-import { Head } from './layout'
+import { Head, Modal } from './layout'
 import {
   householdApi,
   type HouseholdMember,
@@ -29,10 +30,11 @@ import {
 } from './household-api'
 import { AutoCapturePanel } from './auto-capture'
 import { BriefingsPanel } from './briefings'
+import { FamilyNotesPanel } from './family-notes'
 import { TimetablePanel } from './timetable'
 import './household.css'
 
-type SubTab = 'lists' | 'courses' | 'briefings' | 'items' | 'schedules' | 'members' | 'relays' | 'auto-capture'
+type SubTab = 'lists' | 'notes' | 'courses' | 'briefings' | 'items' | 'schedules' | 'members' | 'relays' | 'auto-capture'
 
 const roleLabels: Record<HouseholdMember['role'], string> = {
   parent: '家长',
@@ -71,12 +73,21 @@ function fmtTime(iso: string | null): string {
   return iso.replace('T', ' ').slice(0, 16)
 }
 
+function isAllDaySchoolEvent(item: ScheduleItem): boolean {
+  return item.source === 'school_notice' && fmtTime(item.due_at).endsWith(' 00:00')
+}
+
+function scheduleTime(item: ScheduleItem): string {
+  return isAllDaySchoolEvent(item) ? fmtTime(item.due_at).slice(0, 10) + ' 全天' : fmtTime(item.next_notify_at || item.due_at)
+}
+
 export function Household({ initialTab = 'lists' }: { initialTab?: SubTab }) {
   const [tab, setTab] = useState<SubTab>(initialTab)
   const [data, setData] = useState<HouseholdSnapshot | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [schoolRemoval, setSchoolRemoval] = useState<{ label: string; action: () => Promise<unknown> } | null>(null)
 
   // Form states
   const [listName, setListName] = useState('买菜清单')
@@ -138,6 +149,11 @@ export function Household({ initialTab = 'lists' }: { initialTab?: SubTab }) {
     }
   }
 
+  function removeItem(source: string | undefined, label: string, action: () => Promise<unknown>) {
+    if (source === 'school_notice') setSchoolRemoval({ label, action })
+    else void run(action)
+  }
+
   const totalListCount = useMemo(() => {
     if (!data) return 0
     return Object.values(data.lists).reduce((acc, arr) => acc + arr.filter((x) => !x.checked).length, 0)
@@ -195,10 +211,30 @@ export function Household({ initialTab = 'lists' }: { initialTab?: SubTab }) {
 
       {error && <p className="warnline mb-4" role="alert">{error}</p>}
 
+      {schoolRemoval && (
+        <Modal title="删除学校安排？" close={() => setSchoolRemoval(null)}>
+          <strong className="wrap-anywhere">{schoolRemoval.label}</strong>
+          <p>对应的学校日程和关联的课表调整会一起删除。若删除的是复课通知，关联假期将恢复为复课日期待通知。</p>
+          <p>共享资料中的学校通知摘要会保留。</p>
+          <div className="modal-actions">
+            <button className="btn secondary" onClick={() => setSchoolRemoval(null)}>取消</button>
+            <button className="btn destructive" disabled={busy} onClick={() => {
+              setSchoolRemoval(null)
+              void run(schoolRemoval.action)
+            }}>确认删除</button>
+          </div>
+        </Modal>
+      )}
+
       <div className="hh-tabs" role="tablist" aria-label="家庭事实分类">
         <button className="hh-tab" role="tab" aria-selected={tab === 'lists'} onClick={() => setTab('lists')}>
           <ListChecks size={16} />共享清单 <span className="hh-count">{totalListCount}</span>
         </button>
+        {!onPhone && (
+          <button className="hh-tab" role="tab" aria-selected={tab === 'notes'} onClick={() => setTab('notes')}>
+            <BookOpen size={16} />共享资料
+          </button>
+        )}
         <button className="hh-tab" role="tab" aria-selected={tab === 'courses'} onClick={() => setTab('courses')}>
           <CalendarDays size={16} />课程表 <span className="hh-count">{data?.timetable.courses.length ?? 0}</span>
         </button>
@@ -231,10 +267,12 @@ export function Household({ initialTab = 'lists' }: { initialTab?: SubTab }) {
         <section className="card panel"><p>正在加载…</p></section>
       ) : !data ? (
         <section className="card panel"><p>暂时无法连接本机家庭事实库。</p></section>
+      ) : tab === 'notes' && !onPhone ? (
+        <FamilyNotesPanel snapshot={data} />
       ) : tab === 'auto-capture' && !onPhone ? (
         <AutoCapturePanel schedules={data.schedules} onHouseholdChanged={load} />
       ) : tab === 'courses' ? (
-        <TimetablePanel timetable={data.timetable} members={data.members} busy={busy} run={run} />
+        <TimetablePanel timetable={data.timetable} members={data.members} busy={busy} run={run} removeItem={removeItem} />
       ) : tab === 'briefings' ? (
         <BriefingsPanel briefings={data.briefings} members={data.members} busy={busy} run={run} />
       ) : tab === 'lists' ? (
@@ -506,19 +544,20 @@ export function Household({ initialTab = 'lists' }: { initialTab?: SubTab }) {
           ) : (
             <div>
               {data.schedules.map((s) => (
-                <div className="hh-row" key={s.id}>
+                <div className="hh-row hh-schedule" key={s.id}>
                   <div className="hh-row-main">
                     <strong>{s.title}</strong>
                     <div className="hh-meta">
                       <span className="hh-tag">{kindLabels[s.kind]}</span>
                       <span className="hh-tag quiet">{recurrenceLabels[s.recurrence]}</span>
                       {s.source === 'auto_capture' && <span className="hh-tag quiet">自动收录</span>}
-                      {s.channel === 'none' && s.due_at && <span className="hh-tag warn">默认静音</span>}
-                      <span>时间：{fmtTime(s.next_notify_at || s.due_at)}</span>
+                      {s.source === 'school_notice' && <span className="hh-tag">学校通知同步</span>}
+                      {s.channel === 'none' && <span className="hh-tag quiet">不单独到点提醒</span>}
+                      <span>时间：{scheduleTime(s)}</span>
                       <span>对象：{s.target_member_id ? (memberNameById.get(s.target_member_id) ?? s.target_member_id) : '全家'}</span>
                     </div>
                   </div>
-                  {s.channel === 'none' && s.due_at && (
+                  {s.channel === 'none' && s.due_at && !isAllDaySchoolEvent(s) && (
                     <button
                       className="btn secondary small"
                       disabled={busy}
@@ -538,7 +577,8 @@ export function Household({ initialTab = 'lists' }: { initialTab?: SubTab }) {
                     className="icon danger"
                     aria-label={'删除事项 ' + s.title}
                     disabled={busy}
-                    onClick={() => run(() => householdApi.updateScheduleStatus(s.id, 'delete'))}
+                    onClick={() => removeItem(s.source, `${scheduleTime(s)} · ${s.title}`,
+                      () => householdApi.updateScheduleStatus(s.id, 'delete'))}
                   >
                     <Trash2 size={16} />
                   </button>

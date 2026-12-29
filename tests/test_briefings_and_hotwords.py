@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -250,7 +250,14 @@ class BriefingsAndHotwordsTest(unittest.TestCase):
         self.assertEqual(len(list((self.ovsa / "data" / "alice" / "owner-notices").glob("*.json"))), 1)
 
     def test_home_mcp_briefing_tools(self) -> None:
+        # Keep the fixed forecast outside "today" and "tomorrow" on every run.
+        self.enterContext(patch("home_agent.home_store.local_now", return_value=datetime(2026, 12, 28, tzinfo=TZ_CN)))
         self.store.save_courses([{"weekday": "周三", "category": "school", "name": "语文"}])
+        self.store.save_family_notes(
+            [{"category": "dictation", "title": "错题本", "content": "复习蝴蝶"}],
+            added_by="家人", source="weixin",
+        )
+        self.store.update_briefing_settings(morning_include_lists=True, bedtime_include_lists=True)
         svc = HomeMcpService(
             self.store,
             actor="mike",
@@ -269,6 +276,9 @@ class BriefingsAndHotwordsTest(unittest.TestCase):
 
         out_b = svc.call_tool("get_bedtime_summary", {"date": "2026-12-31"})
         self.assertIn("带伞", out_b)
+        for briefing in (out_m, out_b):
+            self.assertNotIn("错题本", briefing)
+            self.assertNotIn("复习蝴蝶", briefing)
 
         out_cfg = svc.call_tool("configure_briefings", {"city": "杭州", "bedtime_time": "21:15", "morning_every_day": True})
         self.assertIn("杭州", out_cfg)

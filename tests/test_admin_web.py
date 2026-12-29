@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from home_agent.admin_web import create_app, start_admin
+from home_agent.admin_web import create_app, phone_app, start_admin
 
 
 ORIGIN = "http://127.0.0.1:8765"
@@ -178,6 +178,70 @@ class AdminWebTests(unittest.TestCase):
             config.write_text("{", encoding="utf-8")
             unknown = client.get("/api/wake").json()["agent"]
             self.assertEqual((unknown["runtime"], unknown["model"], unknown["runtimeSource"]), ("", "", "unknown"))
+
+    def test_notes_on_demand_search_pagination_and_deletion(self):
+        from home_agent.home_store import HouseholdStore
+
+        root = self.dist.parent
+        store = HouseholdStore(root / "household.db")
+        word, study, general = store.save_family_notes([
+            {"category": "dictation", "title": "词语", "content": "葡萄听写"},
+            {"category": "study", "title": "数学", "content": "葡萄分组"},
+            {"category": "general", "title": "葡萄", "content": "买回后冷藏"},
+        ], added_by="测试", source="weixin")
+        app = create_app(self.runtime, store=store, ovsa_dir=root)
+        client = self.enterContext(TestClient(app, base_url=ORIGIN))
+        with patch("home_agent.admin_web.fetch_weather_forecast", return_value=None):
+            snapshot = client.get("/api/household")
+            self.assertNotIn("notes", snapshot.json())
+            self.assertNotIn("葡萄", snapshot.text)
+
+        path = "/api/household/notes"
+        params = {"category": "study", "query": "葡萄", "limit": 1}
+        first = client.get(path, params=params)
+        self.assertEqual(first.headers["cache-control"], "no-store")
+        self.assertEqual(first.json(), {"notes": [study], "has_more": True})
+        self.assertEqual(client.get(path, params={**params, "offset": 1}).json(),
+                         {"notes": [word], "has_more": False})
+        self.assertEqual(client.get(path, params={"query": "冷藏"}).json()["notes"], [general])
+        for bad in ({"category": "other"}, {"limit": 0}, {"limit": 51}, {"offset": -1}):
+            self.assertEqual(client.get(path, params=bad).status_code, 400)
+        target = f"{path}/{word['id']}"
+        self.assertEqual(client.delete(target).status_code, 403)
+        self.assertEqual(client.get(path, headers={"Origin": "null"}).status_code, 403)
+        for expected in (True, False):
+            self.assertEqual(client.delete(target, headers={"Origin": ORIGIN}).json(), {"deleted": expected})
+        self.assertEqual(client.get(path).json(), {"notes": [general, study], "has_more": False})
+        self.assertEqual(self.client.get(path).status_code, 503)
+
+    def test_notes_max_page_needs_one_more_result(self):
+        from home_agent.home_store import HouseholdStore
+
+        root = self.dist.parent
+        store = HouseholdStore(root / "household.db")
+        store.save_family_notes([
+            {"category": "study", "title": "练习", "content": f"题目 {i}"} for i in range(50)
+        ], added_by="测试", source="weixin")
+        app = create_app(self.runtime, store=store, ovsa_dir=root)
+        client = self.enterContext(TestClient(app, base_url=ORIGIN))
+        path = "/api/household/notes?category=study&limit=50"
+        self.assertFalse(client.get(path).json()["has_more"])
+        store.save_family_notes([{"category": "dictation", "title": "语文", "content": "新词"}],
+                                added_by="测试", source="voice")
+        page = client.get(path).json()
+        self.assertTrue(page["has_more"])
+        self.assertEqual(len(page["notes"]), 50)
+        self.assertFalse(client.get(path + "&offset=1").json()["has_more"])
+
+    def test_phone_listener_has_no_notes_routes(self):
+        session = Mock()
+        session.network.address = "192.168.36.23"
+        session.network.allows.return_value = True
+        session.closed.is_set.return_value = False
+        origin = f"https://{session.network.address}:8766"
+        with TestClient(phone_app(session, 8766), base_url=origin, headers={"Origin": origin}) as phone:
+            self.assertEqual(phone.get("/api/household/notes").status_code, 404)
+            self.assertEqual(phone.delete("/api/household/notes/1").status_code, 404)
 
     def test_household_api_crud_and_guest_mode(self):
         from home_agent.home_store import HouseholdStore
