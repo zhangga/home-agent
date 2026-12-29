@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import date, datetime, time, timedelta
 
@@ -35,11 +36,12 @@ CHANGE_SCHEMA = {
     "items": {
         "type": "object", "additionalProperties": False,
         "properties": {
-            "kind": {"type": "string", "enum": ["break", "exam", "dismissal", "activity", "return"],
-                     "description": "放假/居家、考试、放学调整、到校活动、正式复课。报到活动不等于正式复课。"},
+            "kind": {"type": "string",
+                     "enum": ["break", "exam", "dismissal", "activity", "return", "bring", "wear", "payment"],
+                     "description": "放假/居家、考试、放学调整、到校活动、正式复课、独立带物、穿着、缴费期限。报到活动不等于正式复课。"},
             "date": {"type": "string", "description": "实际日期或起始日 YYYY-MM-DD，按通知学年判断跨年"},
             "previous_date": {"type": "string", "description": "明确改期的单日事项原日期 YYYY-MM-DD，保持原事项名。假期和区间不用。"},
-            "title": {"type": "string", "maxLength": 60, "description": "简短事项名，不含时间，考试按学科分条"},
+            "title": {"type": "string", "maxLength": 60, "description": "简短事项名，如带水壶、穿校服、缴纳活动费。不含时间、金额、账号或链接。"},
             "time": {"type": "string", "description": "HH:MM。放学必填，假期不填，考试或活动未说明时间时省略。"},
             "end_time": {"type": "string", "description": "考试或活动结束时间 HH:MM"},
             "details": {"type": "string", "maxLength": 180, "description": "简短的带物、穿搭、接送地点或听力时段等"},
@@ -103,6 +105,11 @@ def expand_school_changes(changes: list[dict]) -> list[dict]:
             raise ValueError("仅假期可设为结束待通知")
         if change.get("replaces_classes") and kind not in ("activity", "exam"):
             raise ValueError("仅考试或到校活动可取代常规课")
+        if kind == "payment" and (
+            change.get("details") or not title.isprintable()
+            or re.search(r"[:：/@￥¥$]|\d{6}|[\d一二三四五六七八九十百千万两]\s*[元块]|账号|卡号|收款码|付款码", title)
+        ):
+            raise ValueError("缴费只记事项名和截止日期或时间，不填写支付详情。")
         if kind == "dismissal" or "time" in change:
             _clock(change.get("time"))
         if "end_time" in change and (kind not in ("activity", "exam") or "time" not in change
@@ -118,7 +125,7 @@ def expand_school_changes(changes: list[dict]) -> list[dict]:
             if ranged and classify_cn_day(day).kind != "workday":
                 continue
             key = f"{'dismissal_range' if ranged else kind}:{day.isoformat()}"
-            if kind in ("exam", "activity"):
+            if kind in ("exam", "activity", "bring", "wear", "payment"):
                 key += ":" + title
             item = dict(change, date=day.isoformat(), title=title, key=key, ranged=ranged)
             previous = expanded.get(key)

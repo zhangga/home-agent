@@ -11,6 +11,7 @@ from typing import Callable
 from .health_delivery import DAY, HealthDelivery
 from .home_delivery import DEFAULT_OVSA_DIR
 from .home_store import HouseholdStore
+from .household_intake import purge_pickup_receipts
 
 CHECK_INTERVAL = 60
 FAULT_INTERVAL = 10
@@ -134,6 +135,7 @@ class HealthWatch:
         with self.store._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if now - self._last_cleanup >= 3600:
+                purge_pickup_receipts(conn, now)
                 conn.execute("DELETE FROM ring_receipts WHERE fire_at<?", (now - DAY * 7,))
                 conn.execute("""UPDATE ring_receipts SET result='expired'
                                 WHERE result='pending' AND fire_at<? AND reason!='ringing'""", (now - DAY,))

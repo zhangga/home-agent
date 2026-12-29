@@ -19,21 +19,25 @@ from .cn_calendar import parse_date_input
 from .family_notes import FamilyNotes, NOTE_ID, REVISION
 from .home_delivery import DEFAULT_OVSA_DIR, HouseholdDispatcher
 from .home_store import DEFAULT_DB_PATH, HouseholdStore, local_now
+from .household_intake import HouseholdIntake
+from .intake_tools import INTAKE_NAMES, INTAKE_TOOLS, call_intake
 from .school_notice import CHANGE_SCHEMA
 from .weather import fetch_weather_forecast
 from .weixin_review import AgentActions, REVIEW_ACTIONS, WeixinReview
 
 SERVER_NAME = "home-mcp"
-SERVER_VERSION = "1.5.0"
+SERVER_VERSION = "1.6.0"
 
 FAMILY_NOTE_POLICY = (
     "本人交代共享或家庭用途明确的非敏感资料，提炼摘要保存到麦克的家庭 OpenViking。物品、日程、清单、课表用对应工具。"
     "其他家庭资料、学校通知、错题本等调用 save_family_notes。只给我记、敏感或归属不明的内容不共享。更正或撤回先查 id 和 revision，撤回用 delete_family_note。"
-    "学校通知有明确的放假、复课、考试、放学变更或到校活动时，保存时同时提供 school_changes 同步日程与课表。仅要求摘录时不传。"
+    "学校通知有明确的放假、复课、考试、放学变更、到校活动、带物、穿搭或缴费期限时，保存时同时提供 school_changes 同步日程与课表。仅要求摘录时不传。"
+    "照片收纳、药盒和取件通知用 record_household_batch，查询或核销用 manage_pickups，药盒查 manage_medicine_batches。"
     "复习、听写、易错字直接查 find_family_notes，不能只查个人记忆。"
 )
 
 TOOLS: list[dict[str, Any]] = [
+    *INTAKE_TOOLS,
     {
         "name": "set_item_location",
         "description": "记录或更新任意家庭物品的最新位置（如车钥匙、医保卡、备用电池等）。同名或同别名物品会自动覆盖旧位置。",
@@ -139,7 +143,7 @@ TOOLS: list[dict[str, Any]] = [
             "把确认可共享的资料摘要写入家庭 OpenViking，微信和客厅共用。家庭资料、学校通知、练习、错题照片或 PDF，"
             "包括后台任务的成果。仅限非敏感、适合全家且未要求私存的摘要。不要传聊天原文、附件、路径、身份、账号、财务或医疗隐私。"
             "分条写入，保留可直接复习的题干和订正，易错字含具体词语。同日同类别同标题同正文自动去重。"
-            "学校通知同时传 school_changes 同步放假、复课、考试、放学调整和到校活动。仅要求摘录或安排未定时不传，勿另建重复提醒。"
+            "学校通知同时传 school_changes 同步放假、复课、考试、放学调整、活动、带物、穿搭和缴费期限。仅摘录或未定时不传，勿另建重复提醒。"
         ),
         "inputSchema": {
             "type": "object",
@@ -628,7 +632,8 @@ class HomeMcpService:
             return _render(weather["spoken_summary"], weather)
 
         # School material is also readable and editable through its linked records.
-        if name in {
+        if name in INTAKE_NAMES or name in {
+            "set_item_location", "find_item_location", "delete_item_location",
             "save_family_notes", "find_family_notes", "delete_family_note",
             "list_schedules", "upsert_schedule", "update_schedule_status",
             "get_daily_courses", "list_timetable", "save_courses", "delete_course",
@@ -637,6 +642,15 @@ class HomeMcpService:
         }:
             self._check_guest_mode()
         actor_id, actor_name = self._actor_label()
+
+        if name in INTAKE_NAMES:
+            args = dict(args)
+            if self.review:
+                self.review.check_inputs(args)
+            intake = HouseholdIntake(self.store, source=self.source, actor=actor_name)
+            summary, result = call_intake(intake, name, args)
+            self._check_guest_mode()
+            return _render(summary, result)
 
         if name == "set_item_location":
             item = self.store.set_item_location(

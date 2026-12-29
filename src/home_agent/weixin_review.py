@@ -20,6 +20,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from .family_notes import FamilyNotes
+from .intake_tools import INTAKE_NAMES
 
 REVIEW_ACTIONS = (
     "send_message", "reply_message", "notify_owner", "stay_silent",
@@ -174,19 +175,19 @@ class WeixinReview:
         self.pending: dict[tuple[str, tuple[str, ...]], _Receipt] = {}
 
     def allows(self, name):
-        return self.router or name not in ("save_family_notes", "delete_family_note")
+        return self.router or (name not in INTAKE_NAMES and name not in ("save_family_notes", "delete_family_note"))
 
     def tools(self, tools):
         result = []
         for tool in tools:
             if not self.allows(tool["name"]):
                 continue
-            if tool["name"] == "save_family_notes":
+            if tool["name"] == "save_family_notes" or tool["name"] in INTAKE_NAMES:
                 tool = deepcopy(tool)
                 schema = tool["inputSchema"]
                 schema["properties"].update(
                     event_ids={"type": "array", "minItems": 1, "maxItems": 50, "items": _EVENT,
-                               "description": "仅列本次共享摘要对应的本人微信 event=。"},
+                               "description": "仅列本次请求对应的本人微信 event=，确认清单时用当前确认消息的编号。"},
                     task_ids={"type": "array", "minItems": 1, "maxItems": 10, "items": _EVENT,
                               "description": "后台成果填对应的 task=，与最终投递一致。"},
                 )
@@ -206,11 +207,15 @@ class WeixinReview:
         now = time.monotonic()
         self.pending = {k: v for k, v in self.pending.items() if v.expires > now}
 
-    @contextmanager
-    def saving(self, args):
+    def check_inputs(self, args):
         events = _ids(args.pop("event_ids", None))
         tasks = _ids(args.pop("task_ids", []), tasks=True)
         self.actions.check_owner_inputs(events, tasks)
+        return events, tasks
+
+    @contextmanager
+    def saving(self, args):
+        events, tasks = self.check_inputs(args)
         self._expire()
         # Saving just the note cannot clear a failed calendar sync. Keep only
         # the digest of this operation, never the arguments.

@@ -300,6 +300,23 @@ class SpokenTransitionTest(unittest.TestCase):
         with self.wake.store._connect() as conn:
             self.assertNotIn(note["content"], "".join(conn.iterdump()))
 
+    def test_collected_pickup_is_not_replayed_even_if_another_arrives(self):
+        from home_agent.household_intake import HouseholdIntake
+
+        intake = HouseholdIntake(self.wake.store)
+        entry = dict(kind="pickup", station="北门", code="A-03-0012")
+        args = dict(action="save", confirmed=True, entries=[entry])
+        row, = intake.intake(args)["entries"]
+        self.ask()
+        self.reply("北门取件码 A-03-0012。")
+        self.wait_for(lambda: self.wake.last_final_reply)
+        self.assertIn("A，零、三，零、零、一、二", self.wake.last_final_reply.text)
+        intake.pickups(dict(action="collect", pickup_ids=[row["pickup_id"]]))
+        intake.intake(dict(args, entries=[dict(entry, code="9955")]))
+        self.assertIn("没有", self.say_and_wait("麦克，再说一遍"))
+        self.assertNotIn("0012", self.events.getvalue())
+        self.assertNotIn("零、零、一、二", self.events.getvalue())
+
     def test_replay_privacy_is_checked_again_after_audio_synthesis(self):
         self.ask()
         self.reply("这是临时测试的回答。")

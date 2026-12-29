@@ -203,6 +203,31 @@ class WeixinReviewTest(unittest.TestCase):
         self.share(blocked=True)
         self.assertFalse(self.ov.files)
 
+    def test_business_tools_require_owner_inputs_and_no_shared_note(self):
+        tools = self.tools(self.wx)
+        with patch.object(self.actions, "tools", return_value=[{"name": "task_report"}]):
+            worker = self.assistant("alice")
+        for name, args in (
+            ("record_household_batch", dict(action="save", confirmed=True, entries=[
+                dict(kind="pickup", station="南门", code="0067")])),
+            ("manage_pickups", dict(action="list", include_codes=True)),
+            ("manage_medicine_batches", dict(action="list")),
+        ):
+            self.assertIn("event_ids", tools[name])
+            self.assertNotIn(name, self.tools(worker))
+            with self.assertRaises(ValueError):
+                worker.call_tool(name, dict(args, event_ids=["e1"]))
+            for bad in ([], ["other"], ["e1", "e1"]):
+                with self.assertRaises(ValueError):
+                    self.wx.call_tool(name, dict(args, event_ids=bad))
+            payload = dict(args, event_ids=["e1"])
+            result = self.wx.call_tool(name, payload)
+            self.assertEqual(payload["event_ids"], ["e1"])
+            if name == "manage_pickups":
+                self.assertIn("0067", result)
+        self.call("send_message", **self.send, family_review=[review(decision="none")])
+        self.assertFalse(self.ov.requests)
+
     def test_worker_cannot_write_and_router_requires_explicit_consent_and_event(self):
         self.call("save_family_notes", notes=[self.note], shareable=True, blocked=True)
         for events in ([], [" "], ["e1", "e1"], [None], ["e1", "unrelated"]):

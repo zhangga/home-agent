@@ -375,6 +375,8 @@ class AdminWebTests(unittest.TestCase):
         origin = f"https://{session.network.address}:8766"
         with TestClient(phone_app(session, 8766), base_url=origin, headers={"Origin": origin}) as phone:
             self.assertEqual(phone.get("/api/household/notes").status_code, 404)
+            for endpoint in ("intake", "pickups", "medicines"):
+                self.assertEqual(phone.post("/api/household/" + endpoint, json={"action": "list"}).status_code, 404)
             self.assertEqual(phone.delete("/api/household/notes/" + "a" * 32).status_code, 404)
             self.assertEqual(phone.get("/api/tts/output").status_code, 404)
             self.assertEqual(phone.put("/api/tts/output", json={"output_volume": .4}).status_code, 404)
@@ -383,6 +385,36 @@ class AdminWebTests(unittest.TestCase):
             self.assertEqual(phone.get("/api/health/room").status_code, 404)
             self.assertEqual(phone.post("/api/health/room", json={"action": "check"}).status_code, 404)
             self.assertEqual(phone.post("/api/timers", json={"action": "cancel", "id": 1}).status_code, 404)
+
+    def test_intake_routes_on_local_admin_hide_codes_by_default(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store = HouseholdStore(root / "intake.db")
+        app = create_app(self.runtime, dist=self.dist, store=store, ovsa_dir=root)
+        client = self.enterContext(TestClient(app, base_url=ORIGIN))
+        url = "/api/household"
+        def call(path, **data):
+            result = client.post(url + "/" + path, json=data, headers={"Origin": ORIGIN})
+            self.assertEqual(result.headers.get("cache-control"), "no-store")
+            return result
+        entries = [dict(kind="pickup", station="西门", code="T-001-6029"),
+                   dict(kind="medicine", item_name="示例", location="抽屉", expires_on="2028-04")]
+        self.assertEqual(client.post(url + "/intake", json={"action": "list"}).status_code, 403)
+        self.assertEqual(call("intake", action="save", entries=entries).status_code, 400)
+        self.assertEqual(call("pickups", action="list", include_codes="no").status_code, 400)
+        self.assertEqual(call("medicines", action="delete", batch_id=True).status_code, 400)
+        self.assertEqual(call("intake", action="save", entries=entries, confirmed=True).status_code, 200)
+        snap = client.get(url)
+        self.assertNotIn("T-001-6029", snap.text)
+        self.assertEqual(snap.json()["pickups"]["count"], 1)
+        self.assertEqual(snap.json()["medicine_batches"][0]["expires_on"], "2028-04")
+        self.assertNotIn("T-001-6029", call("pickups", action="list").text)
+        shown = call("pickups", action="list", station="西门", include_codes=True).json()
+        item = shown["groups"][0]["pickups"][0]
+        self.assertEqual(item["code"], "T-001-6029")
+        self.assertEqual(call("pickups", action="collect", pickup_ids=[item["id"]]).json()["remaining"], 0)
+        batch = call("medicines", action="list").json()["batches"][0]
+        self.assertTrue(call("medicines", action="delete", batch_id=batch["batch_id"]).json()["deleted"])
+        self.assertFalse(client.get(url).json()["medicine_batches"])
 
     def test_household_api_crud_and_guest_mode(self):
         with tempfile.TemporaryDirectory() as tmp:

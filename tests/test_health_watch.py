@@ -61,6 +61,15 @@ class HealthTests(unittest.TestCase):
         for p in self.outbox.glob("*.json"):
             p.unlink()
 
+    def test_expired_pickup_receipts_removed_without_new_parcels(self):
+        with self.store._connect() as conn:
+            conn.executemany("INSERT INTO collected_pickups VALUES(?,?)",
+                             [("old", self.now - 7 * 86400), ("recent", self.now)])
+        self.advance()
+        with self.store._connect() as conn:
+            self.assertEqual([r[0] for r in conn.execute("SELECT fingerprint FROM collected_pickups")], ["recent"])
+        self.assertFalse(self.messages())
+
     def test_five_minutes_one_fault_then_recovery_in_order_across_restarts(self):
         self.watch.delivery.configure("parent")
         self.parts.update(speaker=False, microphone=False)

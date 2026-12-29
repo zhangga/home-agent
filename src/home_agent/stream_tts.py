@@ -30,7 +30,11 @@ _TEMPERATURE = re.compile(
     r"(?<![\d.])([-−]?\d+(?:\.\d+)?)[ \t]*"
     r"(?:(?:℃|°[Cc]|度)?[ \t]*[-–—~～至到][ \t]*([-−]?\d+(?:\.\d+)?)[ \t]*)?(?:℃|°[Cc]|度)"
 )
-_CODE = re.compile(r"((?:取件码|提货码|验证码|取货码|自提码)\s*(?:是|为)?\s*[:：]?\s*)([0-9]{4,6})(?![0-9A-Za-z-])")
+_CODE = re.compile(r"(验证码\s*(?:是|为)?\s*[:：]?\s*)([0-9]{4,6})(?![0-9A-Za-z-])")
+_PICKUP = re.compile(
+    r"((?:取件码|提货码|取货码|自提码)\s*(?:是|为)?\s*[:：]?\s*)"
+    r"([0-9A-Za-z][0-9A-Za-z-]{0,22}[0-9A-Za-z])(?![0-9A-Za-z-])"
+)
 _UNITS = {"km/h": "公里每小时", "km": "公里", "kg": "千克", "cm": "厘米", "mm": "毫米", "ml": "毫升"}
 _MEASURE = re.compile(r"(\d+(?:\.\d+)?)\s*(km/h|km|kg|cm|mm|ml)(?![A-Za-z0-9/])", re.I)
 
@@ -54,6 +58,15 @@ def normalize_for_speech(text: str) -> str:
                   for value in match.groups() if value]
         return "到".join(values) + "度"
 
+    def pickup_code(match: re.Match) -> str:
+        code = match[2]
+        if not any(c.isdigit() for c in code) or "--" in code:
+            return match[0]
+        def group(part):
+            return "、".join("零一二三四五六七八九"[int(c)] if c.isdigit() else c.upper() for c in part)
+        return match[1] + "，".join(group(part) for part in code.split("-"))
+
+    text = _PICKUP.sub(pickup_code, text)
     text = _DATE.sub(spoken_date, text)
     text = re.sub(r"(?<=[:：]\d\d)[ \t]*[-–—~～][ \t]*(?=\d{1,2}[:：]\d\d)", "到", text)
     text = _TIME.sub(spoken_time, text)

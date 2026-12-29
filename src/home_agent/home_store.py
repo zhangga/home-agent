@@ -84,6 +84,28 @@ CREATE TABLE IF NOT EXISTS item_locations (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS medicine_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id INTEGER NOT NULL REFERENCES item_locations(id) ON DELETE CASCADE,
+    specification TEXT NOT NULL DEFAULT '',
+    expires_on TEXT NOT NULL DEFAULT '',
+    UNIQUE(item_id, specification, expires_on)
+);
+
+CREATE TABLE IF NOT EXISTS household_pickups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    station TEXT NOT NULL,
+    station_key TEXT NOT NULL,
+    code TEXT NOT NULL,
+    deadline TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(station_key, code)
+);
+CREATE TABLE IF NOT EXISTS collected_pickups (
+    fingerprint TEXT PRIMARY KEY,
+    collected_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS schedules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -521,14 +543,17 @@ class HouseholdStore:
         self.set_state_value("guest_mode", "1" if enabled else "0")
         return self.get_state()
 
-    def replay_scope(self) -> tuple[str, int] | None:
+    def replay_scope(self) -> tuple[str, int, int, int] | None:
         """Only non-content metadata, including withdrawals made by another process."""
         with self._connect() as conn:
             row = conn.execute(
-                """SELECT updated_at, (SELECT count(*) FROM auto_capture_records WHERE status='reverted')
+                """SELECT updated_at, (SELECT count(*) FROM auto_capture_records WHERE status='reverted'),
+                          (SELECT count(*) FROM household_pickups),
+                          coalesce((SELECT max(id) FROM household_pickups),0)
                    FROM household_state WHERE key='guest_mode' AND value='0'"""
             ).fetchone()
-        return (row[0], row[1]) if row else None
+        # AUTOINCREMENT distinguishes a new parcel even when the count is unchanged.
+        return tuple(row) if row else None
 
     @staticmethod
     def _output_settings(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
@@ -727,9 +752,8 @@ class HouseholdStore:
         if not clean_loc:
             raise ValueError("location 不能为空")
         key = _normalize_key(clean_name)
-        now = format_iso(local_now())
-
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             # Also check if an existing item lists this name in its aliases
             existing = conn.execute("SELECT * FROM item_locations WHERE item_key = ?", (key,)).fetchone()
             if existing is None:
@@ -739,44 +763,28 @@ class HouseholdStore:
                         existing = row
                         break
 
-            if existing is not None:
-                merged_aliases = _clean_aliases(json.loads(existing["aliases_json"] or "[]") + (aliases or []))
-                conn.execute(
-                    """
-                    UPDATE item_locations
-                    SET location = ?, aliases_json = ?, note = ?, updated_by = ?, source = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        clean_loc,
-                        json.dumps(merged_aliases, ensure_ascii=False),
-                        note.strip(),
-                        updated_by.strip(),
-                        source.strip(),
-                        now,
-                        existing["id"],
-                    ),
-                )
-                row = conn.execute("SELECT * FROM item_locations WHERE id = ?", (existing["id"],)).fetchone()
-            else:
-                clean_aliases = _clean_aliases(aliases)
-                conn.execute(
-                    """
-                    INSERT INTO item_locations(item_key, item_name, aliases_json, location, note, updated_by, source, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        key,
-                        clean_name,
-                        json.dumps(clean_aliases, ensure_ascii=False),
-                        clean_loc,
-                        note.strip(),
-                        updated_by.strip(),
-                        source.strip(),
-                        now,
-                    ),
-                )
-                row = conn.execute("SELECT * FROM item_locations WHERE item_key = ?", (key,)).fetchone()
+            return self.write_location(conn, existing, clean_name, clean_loc, aliases or [], note.strip(),
+                                       updated_by.strip(), source.strip())
+
+    def write_location(self, conn, existing, name, location, aliases, note, updated_by, source):
+        """Share the current transaction with a reviewed batch. None preserves an existing note."""
+        previous = json.loads(existing["aliases_json"]) if existing else []
+        merged = json.dumps(_clean_aliases(previous + aliases), ensure_ascii=False)
+        now = format_iso(local_now())
+        if existing:
+            item_id = existing["id"]
+            conn.execute(
+                """UPDATE item_locations SET location=?, aliases_json=?, note=coalesce(?,note),
+                   updated_by=?, source=?, updated_at=? WHERE id=?""",
+                (location, merged, note, updated_by, source, now, item_id),
+            )
+        else:
+            item_id = conn.execute(
+                """INSERT INTO item_locations(item_key,item_name,aliases_json,location,note,updated_by,source,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (_normalize_key(name), name, merged, location, note or "", updated_by, source, now),
+            ).lastrowid
+        row = conn.execute("SELECT * FROM item_locations WHERE id=?", (item_id,)).fetchone()
         return self._row_to_item(row)
 
     def find_item_locations(self, query: str | None = None) -> list[dict[str, Any]]:

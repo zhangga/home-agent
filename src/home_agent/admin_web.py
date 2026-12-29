@@ -21,6 +21,7 @@ from . import qa_settings
 from .family_notes import FamilyNotes, NoteConflict
 from .home_delivery import DEFAULT_OVSA_DIR, HouseholdDispatcher
 from .home_store import HouseholdStore
+from .household_intake import HouseholdIntake
 from .hotwords import (
     MAX_HOTWORDS_BYTES,
     inspect_hotwords_file,
@@ -190,10 +191,13 @@ def _household_snapshot(store: HouseholdStore, ovsa_dir: Path = DEFAULT_OVSA_DIR
     brief_settings = store.get_briefing_settings()
     need_weather = brief_settings["morning_include_weather"] or brief_settings["bedtime_include_weather"]
     forecast = fetch_weather_forecast(brief_settings["city"]) if need_weather else None
+    intake = HouseholdIntake(store)
     return {
         "state": store.get_state(),
         "members": store.list_members(),
         "items": store.find_item_locations(),
+        "medicine_batches": intake.medicines({})["batches"],
+        "pickups": intake.pickups({}),  # Never include codes in dashboard polling.
         "schedules": store.list_schedules(status="active"),
         "lists": store.get_lists(include_checked=True),
         "relays": store.list_recent_relays(limit=20),
@@ -393,6 +397,30 @@ def _household_routes(
             return {"deleted": deleted}
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=503)
+
+    async def household_operation(request: Request, operation):
+        body = await _payload(request, limit=128 * 1024)
+        if not body or "action" not in body:
+            return JSONResponse({"error": "请指定要执行的操作。"}, status_code=400)
+        try:
+            intake = HouseholdIntake(need_store(), actor="管理页")
+            return await asyncio.to_thread(operation, intake, body)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (RuntimeError, sqlite3.Error):
+            return JSONResponse({"error": "暂时无法处理家庭登记，请刷新后重试。"}, status_code=503)
+
+    @app.post("/api/household/intake")
+    async def household_intake(request: Request):
+        return await household_operation(request, HouseholdIntake.intake)
+
+    @app.post("/api/household/pickups")
+    async def household_pickups(request: Request):
+        return await household_operation(request, HouseholdIntake.pickups)
+
+    @app.post("/api/household/medicines")
+    async def household_medicines(request: Request):
+        return await household_operation(request, HouseholdIntake.medicines)
 
     @app.post("/api/household/items")
     async def household_item_set(request: Request):

@@ -308,10 +308,34 @@ export type AutoCaptureSnapshot = {
   records: AutoCaptureRecord[]
 }
 
+export type Pickup = {
+  id: number
+  code?: string
+  created_at: string
+  deadline: string
+  overdue: boolean
+}
+
+export type Pickups = {
+  count: number
+  groups: { station: string; pickups: Pickup[] }[]
+}
+
+export type MedicineBatch = {
+  batch_id: number
+  item_id: number
+  item_name: string
+  location: string
+  specification: string
+  expires_on: string
+}
+
 export type HouseholdSnapshot = {
   state: HouseholdState
   members: HouseholdMember[]
   items: ItemLocation[]
+  medicine_batches: MedicineBatch[]
+  pickups: Pickups
   schedules: ScheduleItem[]
   lists: Record<string, SharedListItem[]>
   relays: RelayMessage[]
@@ -344,6 +368,16 @@ async function call<T>(path: string, method: 'GET' | 'POST' | 'PUT' | 'DELETE' =
 
 export const householdApi = {
   snapshot: () => call<HouseholdSnapshot>('/api/household'),
+  registerPickup: (entry: { station: string; code: string; deadline: string; new_delivery?: boolean }) =>
+    call<{ entries: { status: 'new' | 'updated' | 'unchanged' | 'collected' }[] }>('/api/household/intake', 'POST', {
+      action: 'save', confirmed: true, entries: [{ kind: 'pickup', ...entry }],
+    }),
+  revealPickups: (station: string) =>
+    call<Pickups>('/api/household/pickups', 'POST', { action: 'list', station, include_codes: true }),
+  closePickups: (action: 'collect' | 'delete', pickup_ids: number[]) =>
+    call<{ count: number; remaining: number }>('/api/household/pickups', 'POST', { action, pickup_ids }),
+  deleteMedicine: (batch_id: number) =>
+    call<{ deleted: boolean }>('/api/household/medicines', 'POST', { action: 'delete', batch_id }),
   findNotes: ({ category, query, limit, offset }: {
     category: FamilyNote['category'] | ''
     query: string
