@@ -168,6 +168,98 @@ class SpokenTransitionTest(unittest.TestCase):
         self.assertTrue(self.wake.consume(_FakeJob(speech_end_at=time.monotonic()), text, speaker))
         self.wake.checks.submit(lambda: None).result(timeout=1)
 
+    def test_name_only_answers_locally_then_takes_a_new_question_without_judging(self):
+        self.wake.judge = Mock(return_value="ignore")
+        self.wake.on_ambient = Mock()
+        self.wake.stats = CaptureStats()
+        self.wake.store.upsert_member("mom", "小岚", role="parent", voice_id="C")
+        self.say("迈克同学！")
+        self.wait_for(lambda: self.player.spoken and self.wake.snapshot(False)["state"] == "waiting")
+        self.assertEqual(self.player.spoken, ["我在。"])
+        self.assertEqual(self.player.cues, 0)
+        self.assertEqual(self.wake.recent_turns(), [])
+        self.assertEqual(self.wake.stats.snapshot()["wakes"], 0)
+        self.say("我在。")  # Speaker echo
+        self.say("嗯。")
+        self.assertFalse(self.events.getvalue())
+        self.say("明天会下雨吗？", "C")
+        self.wait_for(lambda: self.events.getvalue().strip())
+        event, = self.events.getvalue().splitlines()
+        message = json.loads(event)
+        self.assertIn("明天会下雨吗？", message["content"]["text"])
+        self.assertIn("小岚(家长)", message["content"]["text"])
+        self.assertEqual(self.player.cues, 1)
+        self.assertEqual(self.wake.stats.snapshot()["wakes"], 1)
+        self.wake.judge.assert_not_called()
+        self.wake.on_ambient.assert_not_called()
+        self.mid = message["message"]["id"]
+        self.reply("明天有小雨。")
+        self.wait_for(lambda: self.wake.snapshot(False)["state"] == "waiting")
+        self.assertEqual(self.player.spoken, ["我在。", "明天有小雨。"])
+        self.assertEqual([turn["text"] for turn in self.wake.recent_turns()], ["明天会下雨吗？"])
+
+    def test_question_interrupts_wake_ack_and_takes_local_fast_path(self):
+        speak = self.player.speak
+        interrupted = threading.Event()
+
+        def block_ack(text, cancel, **kwargs):
+            if text != "我在。":
+                return speak(text, cancel, **kwargs)
+            self.player.speak_event.set()
+            if cancel.wait(2):
+                interrupted.set()
+            return False
+
+        self.player.speak = block_ack
+        self.say("麦克")
+        self.assertTrue(self.player.speak_event.wait(1))
+        self.say("现在几点了？")
+        self.assertTrue(interrupted.wait(1))
+        self.wait_for(lambda: self.wake.recent_turns())
+        self.assertEqual([turn["text"] for turn in self.wake.recent_turns()], ["现在几点了？"])
+        self.assertEqual(len(self.player.spoken), 1)
+        self.assertIn("点", self.player.spoken[0])
+        self.assertFalse(self.events.getvalue())
+
+    def test_name_only_interrupts_old_answer_and_stop_closes_wait(self):
+        self.ask()
+        self.wake.consume(_FakeJob(speech_end_at=time.monotonic() - 9), "麦克", None)
+        self.assertEqual(self.wake.snapshot(False)["state"], "thinking")
+        self.say("麦克")
+        self.wait_for(lambda: self.player.spoken and self.wake.snapshot(False)["state"] == "waiting")
+        self.assertTrue(self.reply("迟到的答案。")["dropped"])
+        self.say("停")
+        self.assertEqual(self.wake.snapshot(False)["state"], "ready")
+        now = time.monotonic() + 1
+        self.assertFalse(self.wake.consume(_FakeJob(speech_start_at=now, speech_end_at=now + 1),
+                                           "明天要带伞吗？", None))
+        self.assertEqual(self.player.spoken, ["我在。"])
+        self.assertEqual(len(self.events.getvalue().splitlines()), 1)
+
+    def test_new_question_can_repeat_previous_answer_but_not_delayed_ack_echo(self):
+        self.ask()
+        self.reply("明天有雨。")
+        self.wait_for(lambda: self.wake.recent_turns())
+        self.say("麦克")
+        self.wait_for(lambda: "我在。" in self.player.spoken and self.wake.snapshot(False)["state"] == "waiting")
+        with self.wake.lock:
+            self.wake.echo = None  # Expired while waiting for ASR.
+        self.say("我在。")
+        self.say("明天有雨？")
+        self.wait_for(lambda: len(self.events.getvalue().splitlines()) == 2)
+        self.assertIn("明天有雨？", json.loads(self.events.getvalue().splitlines()[-1])["content"]["text"])
+
+    def test_unavailable_or_stale_name_does_not_arm_or_play(self):
+        self.player.ready = False
+        self.say("麦克")
+        self.player.ready = True
+        self.assertEqual(self.wake.snapshot(False)["state"], "ready")
+        self.wake.consume(_FakeJob(speech_end_at=time.monotonic() - 9), "麦克", None)
+        self.assertEqual(self.wake.snapshot(False)["state"], "ready")
+        self.assertFalse(self.wake.consume(_FakeJob(), "明天要带伞吗？", None))
+        self.assertEqual(self.player.spoken, [])
+        self.assertFalse(self.events.getvalue())
+
     def test_overlapping_wake_echo_with_one_asr_substitution_does_not_restart(self):
         self.ask()
         self.reply("麦克播报测试。")

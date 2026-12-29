@@ -23,7 +23,7 @@ from .school_notice import (
     EFFECTIVE_BREAKS, SUPPRESSED_PICKUPS, apply_school_changes, change_school_status,
     expand_school_changes, migrate_dismissal_keys,
 )
-from .weather import DEFAULT_CITY, DayWeather, WeatherForecast
+from .weather import DEFAULT_CITY, DayWeather, WeatherForecast, parse_wind_kmh
 
 DEFAULT_DB_PATH = Path.home() / ".home-agent" / "household.db"
 
@@ -2313,8 +2313,9 @@ class HouseholdStore:
                     temp_min=float(weather["temp_min"]),
                     temp_max=float(weather["temp_max"]),
                     precip_prob=int(weather.get("precip_prob", 0)),
-                    wind_max_kmh=float(weather.get("wind_max_kmh", 0.0)),
+                    wind_max_kmh=parse_wind_kmh(weather.get("wind_max_kmh")),
                     current_temp=weather.get("current_temp"),
+                    current_wind_kmh=parse_wind_kmh(weather.get("current_wind_kmh")),
                 )
             except (KeyError, TypeError, ValueError):
                 return None
@@ -2718,7 +2719,8 @@ class HouseholdStore:
         spoken_parts: list[str] = []
 
         if weather_alert:
-            sections.append(f"🌦 天气提醒：{weather_dict['compact_summary']}；{weather_alert}")
+            # The alert already includes wind strength and the relevant precautions.
+            sections.append(f"🌦 天气提醒：{w_tom.compact_conditions}（{weather_dict['clothing_tip']}）；{weather_alert}")
             spoken_parts.append(f"天气方面，明天{weather_alert}。")
         if course_segments:
             if special_notes:

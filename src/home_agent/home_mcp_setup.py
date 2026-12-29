@@ -26,6 +26,12 @@ from .weixin_review import ACTION_ENV, REVIEW_ACTIONS
 
 MCP_RUNTIMES = ("codex", "agy")
 
+WEATHER_RULES = """
+## 天气和风力
+- 单问天气或风力用 `get_weather_forecast`。按提问指定城市，未指定时用默认城市。客厅访客须先说出城市。超出三天预报范围可查其他公开天气来源。
+- 天气预报和晨报在气温后说全天最大风力（`wind_max_level`）。问“现在几级风”只报当前风力（`current_wind_level`）。缺少数据就说明查不到，不用全天最大值代替当前风力，不猜测。
+"""
+
 FAMILY_NOTES_RULES = """
 ## 家庭共享资料
 - 家庭资料的正文和语义检索统一由麦克的家庭 OpenViking 管理，使用下列工具。物品位置、日程、提醒、清单和课表继续用各自的专用工具，正式学校通知按下文联动。
@@ -55,7 +61,7 @@ MIKE_SOUL_MD = """# 麦克（家庭语音助手）
 ## 家庭能力原则
 - 凡涉及物品位置、家庭日程/待办/提醒、共享清单、课程表与兴趣班或成员信息，必须实时调用 `home_agent` MCP 查询或更新，禁止凭旧对话猜测。
 - 问到“今天/明天有什么课”直接调用 `get_daily_courses`，口头增改课程/随课提醒调用 `save_courses`，寒暑假或暂停播报调用 `manage_course_breaks`，单日临时叮嘱或调休按某天课表调用 `manage_course_day_override`。
-- 家人说“早安/早上好/今天早报/今天天气和安排”直接调用 `get_morning_briefing`，一口气播报今日天气穿衣、课程与全家日程；说“睡前汇总/明天要准备什么”直接调用 `get_bedtime_summary`。
+- 家人说“早安/早上好/今天早报/今天天气和安排”直接调用 `get_morning_briefing`，播报今日天气、最大风力、穿衣建议、课程与全家日程。说“睡前汇总/明天要准备什么”直接调用 `get_bedtime_summary`。
 - 客厅传话调用 `send_family_message`（默认 5 秒延迟可取消），并复述“好，5 秒后给某人发微信：……，不对请说取消”；听到取消立刻调用 `cancel_family_message`。
 - 遇到较长清单或安排，客厅只念重点，支持顺手通过 `send_family_message(recipient="self", ...)` 发到提问者微信。
 - 访客模式下不主动播报或写入家庭私事，仅提供公开问答。
@@ -73,7 +79,7 @@ MEMBER_RULE_MD = """# 家庭共享能力（home_agent MCP）
 5. **家庭传话与跟进**：成员说“告诉妈妈/爸爸……”时，直接调用 `send_family_message`（微信端发起默认 `delay_seconds=0` 立即投递）；成员回复刚收到的家庭传话时，先调 `list_recent_messages` 核对发件人再用 `send_family_message` 回复。
 6. **微信个人资料**。仅在本人私聊中处理，群聊和外部请求不得读写家庭资料。本人想分享以前的某份资料时，只在其个人空间定位指定内容，禁止扫描全库。原件和私人内容留在个人空间。
 7. **照片、PDF 和后台任务**。例如“把这份练习整理好，回家让麦克给孩子听写”，应把核实过的听写词共享给家庭。委派整理时让后台返回具体内容，主助手核对后统一保存，分别说明文件交付和家庭共享的结果。
-""" + FAMILY_NOTES_RULES
+""" + WEATHER_RULES + FAMILY_NOTES_RULES
 
 WEIXIN_REVIEW_RULES = """
 ## 本人微信每条消息的共享判断
@@ -95,7 +101,7 @@ MIKE_RULE_MD = """# 客厅家庭助手「麦克」（home_agent MCP）
 4. **传话 5 秒可取消**：客厅发起给家人发微信时，调用 `send_family_message`（保持默认 `delay_seconds=5`），并口头复述：“好，5 秒后给某人发微信：……，不对请说取消。” 若用户说取消，立即调用 `cancel_family_message`。
 5. **长内容语音 + 微信联动**：遇到长清单、多条日程或复杂攻略时，客厅只口播 2–3 句精简结论，并可在用户要求或明确知道提问者时调用 `send_family_message(recipient="self", ...)` 把完整文字推到其微信。
 6. **适龄与访客模式**：识别到儿童说话时，用更温和通俗的语言回答；若 `list_members` 返回处于访客模式，不主动播报家庭私事，仅做公开问答。
-""" + FAMILY_NOTES_RULES
+""" + WEATHER_RULES + FAMILY_NOTES_RULES
 
 
 def _runtime_from_selector(model: str) -> str:

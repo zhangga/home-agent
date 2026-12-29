@@ -37,6 +37,28 @@ class WakeTurnTests(unittest.TestCase):
         self.assertEqual(request.question, "车钥匙呢？")
         self.assertTrue(self.turn.begin_reply(request))
 
+    def test_wait_from_end_of_acknowledgement_to_start_of_question(self):
+        turn = WakeTurn("小哈", clock=lambda: self.now)
+        self.assertIsNone(turn.hear("小哈……"))
+        self.now += 1.5
+        turn.acknowledged()
+        start = self.now + 5.9
+        self.now += 11
+        self.assertFalse(turn.waiting())
+        question = "帮我看看明天早上几点出门才来得及？"
+        request = turn.hear(question, speech_start_at=start)
+        self.assertEqual(request.question, question)
+        self.assertTrue(turn.begin_reply(request))
+        turn.finish(request)
+        turn.hear("小哈！")
+        turn.acknowledged()
+        self.now += 6
+        self.assertIsNone(turn.hear("几点了？", speech_start_at=self.now))
+        turn.hear("小哈。")
+        turn.cancel()
+        turn.acknowledged()
+        self.assertFalse(turn.waiting())
+
     def test_wake_again_interrupts_pending_answer_and_playback(self):
         first = self.turn.hear("小维同学几点了？", "A")
         second = self.turn.hear("小维同学，今天周几？", "A")

@@ -208,7 +208,10 @@ export type DayWeatherInfo = {
   temp_min: number
   temp_max: number
   precip_prob: number
-  wind_max_kmh: number
+  wind_max_kmh: number | null
+  wind_max_level: number | null
+  current_wind_kmh: number | null
+  current_wind_level: number | null
   current_temp: number | null
   will_rain: boolean
   will_snow: boolean

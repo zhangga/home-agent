@@ -29,6 +29,7 @@ from home_agent.weather import (
     clear_weather_cache,
     fetch_weather_forecast,
     format_temp_zh,
+    wind_level,
 )
 
 TZ_CN = timezone(timedelta(hours=8))
@@ -71,6 +72,33 @@ class WeatherTest(unittest.TestCase):
     def tearDown(self) -> None:
         clear_weather_cache()
 
+    def test_wind_level_uses_kmh_boundaries_and_distinguishes_missing_from_calm(self):
+        self.assertIsNone(wind_level(None))
+        for speed, expected in ((0, 0), (0.9, 0), (1, 1), (6, 2), (12, 3), (19, 3),
+                                (20, 4), (38, 5), (39, 6), (118, 12), (202, 17), (240, 17)):
+            with self.subTest(speed=speed):
+                self.assertEqual(wind_level(speed), expected)
+
+    def test_bad_or_missing_wind_does_not_hide_the_forecast_or_invent_calm(self):
+        daily = {
+            "time": ["2026-12-30"], "weather_code": [0],
+            "temperature_2m_max": [12], "temperature_2m_min": [4],
+        }
+        for winds in (None, [], [None], [-1], ["bad"], [float("nan")], [float("inf")], [True]):
+            with self.subTest(winds=winds):
+                daily["wind_speed_10m_max"] = winds
+                forecast = fetch_weather_forecast(
+                    "上海", allow_offline_bypass=True, force_refresh=True,
+                    get_json=lambda *_: {"daily": daily, "current": {"wind_speed_10m": 0}},
+                )
+                day = forecast.days[0].to_dict()
+                self.assertIsNone(day["wind_max_kmh"])
+                self.assertIsNone(day["wind_max_level"])
+                self.assertEqual(day["current_wind_level"], 0)
+                self.assertIn("4到12度", day["spoken_summary"])
+                self.assertNotIn("风力", day["spoken_summary"] + day["compact_summary"])
+                self.assertFalse(day["is_notable"])
+
     def test_weather_parsing_cache_clothing_and_notable_change(self) -> None:
         self.assertEqual(format_temp_zh(-3.4), "零下3")
         self.assertEqual(format_temp_zh(8.6), "9")
@@ -97,6 +125,7 @@ class WeatherTest(unittest.TestCase):
         self.assertIsNotNone(fc1)
         assert fc1 is not None
         self.assertEqual(len(calls), 1)  # Built-in Beijing coords skip geocoding
+        self.assertIn("wind_speed_unit=kmh", calls[0])
 
         # Second call hits TTL cache
         fc2 = fetch_weather_forecast("北京", allow_offline_bypass=True, get_json=fake_get_json)
@@ -108,10 +137,16 @@ class WeatherTest(unittest.TestCase):
         assert today is not None and tomorrow is not None
         adv_today = today.advice(day_label="今天")
         self.assertIn("零下2到8度", adv_today["spoken_summary"])
+        self.assertIn("最大风力3级", adv_today["spoken_summary"])
+        self.assertIn("最大风力3级", adv_today["compact_summary"])
+        self.assertEqual(adv_today["current_wind_level"], 2)
+        self.assertEqual(adv_today["wind_max_level"], 3)
         self.assertIn("厚外套", adv_today["clothing_tip"])
         self.assertFalse(adv_today["is_notable"])
 
         adv_tom = tomorrow.advice(prev_day=today, day_label="明天")
+        self.assertIsNone(adv_tom["current_wind_level"])
+        self.assertIn("最大风力6级", adv_tom["notable_note"])
         self.assertTrue(adv_tom["is_notable"])
         self.assertIn("带伞", adv_tom["notable_note"])
         self.assertIn("降温", adv_tom["notable_note"])
@@ -145,6 +180,25 @@ class BriefingsAndHotwordsTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def test_peak_wind_is_reported_without_changing_bedtime_alert_threshold(self):
+        for speed, level in ((None, None), (0, 0), (14, 3), (37, 5), (38, 5), (40, 6)):
+            with self.subTest(speed=speed):
+                weather = {"temp_min": 6, "temp_max": 15, "wind_max_kmh": speed}
+                morning = self.store.resolve_morning_briefing("2026-12-27", weather=weather)
+                self.assertEqual(morning["weather"]["wind_max_level"], level)
+                if level is not None:
+                    self.assertIn(f"最大风力{level}级", morning["spoken_text"])
+                    self.assertIn(f"最大风力{level}级", morning["weixin_text"])
+                night = self.store.resolve_bedtime_summary("2026-12-27", weather_tomorrow=weather)
+                if speed is not None and speed >= 38:
+                    self.assertTrue(night["should_send"])
+                    for key in ("weixin_text", "spoken_text"):
+                        self.assertEqual(night[key].count(f"最大风力{level}级"), 1)
+                        self.assertEqual(night[key].count("注意防风"), 1)
+                else:
+                    self.assertFalse(night["should_send"])
+                    self.assertFalse(night["weather_alert"])
+
     def test_unified_morning_briefing_merges_weather_courses_schedules_without_double_fire(self) -> None:
         self.store.save_courses([
             {"weekday": "周三", "category": "school", "name": "体育", "reminder_note": "穿运动鞋带跳绳"},
@@ -171,6 +225,7 @@ class BriefingsAndHotwordsTest(unittest.TestCase):
         self.assertEqual(len(spoken), 1)
         self.assertIn("北京今天晴", spoken[0])
         self.assertIn("零下2到7度", spoken[0])
+        self.assertIn("最大风力3级", spoken[0])
         self.assertIn("体育", spoken[0])
         self.assertIn("穿运动鞋带跳绳", spoken[0])
         self.assertIn("东门取快递", spoken[0])
@@ -243,6 +298,7 @@ class BriefingsAndHotwordsTest(unittest.TestCase):
         self.assertIn("牛奶(2盒)", payload["text"])
         self.assertIn("记得带伞", payload["text"])
         self.assertIn("降温", payload["text"])
+        self.assertEqual(payload["text"].count("最大风力6级"), 1)
 
         # Dedupe: ticking again 10s later does not push a second time
         c_dup = dispatcher2.tick(datetime(2026, 12, 30, 21, 0, 15, tzinfo=TZ_CN))
@@ -271,6 +327,7 @@ class BriefingsAndHotwordsTest(unittest.TestCase):
         out_m = svc.call_tool("get_morning_briefing", json.dumps({"date": "2026-12-30"}))
         self.assertIn("北京12月30日晴", out_m)
         self.assertIn("零下2到7度", out_m)
+        self.assertIn("最大风力3级", out_m)
         self.assertIn("语文", out_m)
 
         out_b = svc.call_tool("get_bedtime_summary", {"date": "2026-12-31"})

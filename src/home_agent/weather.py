@@ -1,6 +1,6 @@
 """Lightweight, zero-dependency Open-Meteo weather fetcher & Chinese clothing/umbrella advisor.
 
-Used by morning briefings (living-room spoken summary) and bedtime light
+Used by direct weather queries, morning briefings and bedtime light
 summaries (notable tomorrow weather warnings such as rain, snow, or sharp
 temperature drops). Designed to fail gracefully when offline and cache results
 in memory so repeated checks stay fast.
@@ -9,12 +9,14 @@ in memory so repeated checks stay fast.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from bisect import bisect_right
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from typing import Any, Callable
@@ -92,6 +94,24 @@ _WMO_ZH: dict[int, str] = {
 _RAIN_CODES = frozenset({51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99})
 _SNOW_CODES = frozenset({71, 73, 75, 77, 85, 86})
 
+# GB/T 28591-2012, Appendix A. Lower bounds for wind levels 1–17 in km/h.
+_WIND_LEVELS_KMH = (1, 6, 12, 20, 29, 39, 50, 62, 75, 89, 103, 118, 134, 150, 167, 184, 202)
+
+
+def parse_wind_kmh(value: Any) -> float | None:
+    """Missing or invalid wind data is distinct from calm conditions."""
+    if isinstance(value, bool):
+        return None
+    try:
+        speed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return speed if math.isfinite(speed) and speed >= 0 else None
+
+
+def wind_level(kmh: float | None) -> int | None:
+    return bisect_right(_WIND_LEVELS_KMH, kmh) if kmh is not None else None
+
 
 def wmo_condition_zh(code: int) -> str:
     return _WMO_ZH.get(int(code), "多云")
@@ -114,8 +134,9 @@ class DayWeather:
     temp_min: float
     temp_max: float
     precip_prob: int = 0
-    wind_max_kmh: float = 0.0
+    wind_max_kmh: float | None = None
     current_temp: float | None = None
+    current_wind_kmh: float | None = None
 
     @property
     def will_rain(self) -> bool:
@@ -124,6 +145,10 @@ class DayWeather:
     @property
     def will_snow(self) -> bool:
         return self.weather_code in _SNOW_CODES
+
+    @property
+    def compact_conditions(self) -> str:
+        return f"{self.city} {self.condition} {round(self.temp_min)}~{round(self.temp_max)}℃"
 
     def advice(self, *, prev_day: DayWeather | None = None, day_label: str = "今天") -> dict[str, Any]:
         tmax = float(self.temp_max)
@@ -151,13 +176,19 @@ class DayWeather:
             extra_tips.append("有降雪注意保暖防滑")
         elif self.will_rain or self.precip_prob >= 50:
             extra_tips.append("出门记得带伞")
-        if self.wind_max_kmh >= 35:
-            extra_tips.append("风力较大注意防风")
+        peak = wind_level(self.wind_max_kmh)
+        wind = f"最大风力{peak}级" if peak is not None else ""
+        windy = self.wind_max_kmh is not None and self.wind_max_kmh >= 35
+        if windy:
+            extra_tips.append("注意防风")
 
         temp_range = f"{format_temp_zh(tmin)}到{format_temp_zh(tmax)}度"
-        parts = [f"{self.city}{day_label}{self.condition}，{temp_range}", clothing]
-        parts.extend(extra_tips)
-        spoken = "，".join(parts) + "。"
+        conditions = f"{self.city}{day_label}{self.condition}，{temp_range}"
+        compact = self.compact_conditions
+        if wind:
+            conditions += f"，{wind}"
+            compact += f" {wind}"
+        tips = "，".join([clothing, *extra_tips])
 
         # Notable change detection (for calm bedtime summary filtering)
         notable_reasons: list[str] = []
@@ -176,14 +207,18 @@ class DayWeather:
             notable_reasons.append(f"高温达{int(round(tmax))}度，注意防暑")
         elif tmin <= -5 and not any("降温" in r for r in notable_reasons):
             notable_reasons.append(f"最低温零下{abs(int(round(tmin)))}度，注意防寒")
-        if self.wind_max_kmh >= 38:
-            notable_reasons.append("风力较大，注意防风")
+        # Keep the existing bedtime alert threshold. A routine breeze alone
+        # should never trigger a notification.
+        if self.wind_max_kmh is not None and (notable_reasons or self.wind_max_kmh >= 38):
+            notable_reasons.append(wind + ("，注意防风" if windy else ""))
 
         return {
+            "wind_max_level": peak,
+            "current_wind_level": wind_level(self.current_wind_kmh),
             "clothing_tip": clothing,
             "extra_tips": extra_tips,
-            "spoken_summary": spoken,
-            "compact_summary": f"{self.city} {self.condition} {int(round(tmin))}~{int(round(tmax))}℃（{clothing}{'，' + '，'.join(extra_tips) if extra_tips else ''}）",
+            "spoken_summary": f"{conditions}，{tips}。",
+            "compact_summary": f"{compact}（{tips}）",
             "is_notable": bool(notable_reasons),
             "notable_note": "；".join(notable_reasons),
         }
@@ -323,6 +358,7 @@ def fetch_weather_forecast(
         "longitude": f"{lon:.4f}",
         "current": "temperature_2m,weather_code,wind_speed_10m",
         "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max",
+        "wind_speed_unit": "kmh",
         "forecast_days": 3,
         "timezone": "auto",
     })
@@ -341,10 +377,14 @@ def fetch_weather_forecast(
     tmaxs = daily.get("temperature_2m_max") or []
     tmins = daily.get("temperature_2m_min") or []
     probs = daily.get("precipitation_probability_max") or []
-    winds = daily.get("wind_speed_10m_max") or []
+    winds = daily.get("wind_speed_10m_max")
+    if not isinstance(winds, list):
+        winds = []
     current = data.get("current") if isinstance(data.get("current"), dict) else {}
     cur_temp_raw = current.get("temperature_2m")
     cur_temp = float(cur_temp_raw) if isinstance(cur_temp_raw, (int, float)) else None
+    cur_wind = parse_wind_kmh(current.get("wind_speed_10m"))
+    current_date = str(current.get("time") or "")[:10]
 
     days: list[DayWeather] = []
     for idx, iso in enumerate(times):
@@ -355,7 +395,8 @@ def fetch_weather_forecast(
         except (IndexError, TypeError, ValueError):
             continue
         prob = int(round(float(probs[idx]))) if idx < len(probs) and probs[idx] is not None else 0
-        wind = float(winds[idx]) if idx < len(winds) and winds[idx] is not None else 0.0
+        wind = parse_wind_kmh(winds[idx]) if idx < len(winds) else None
+        is_current = str(iso)[:10] == current_date if current_date else idx == 0
         days.append(
             DayWeather(
                 date=str(iso)[:10],
@@ -365,8 +406,9 @@ def fetch_weather_forecast(
                 temp_min=tmin,
                 temp_max=tmax,
                 precip_prob=max(0, min(100, prob)),
-                wind_max_kmh=max(0.0, wind),
-                current_temp=cur_temp if idx == 0 else None,
+                wind_max_kmh=wind,
+                current_temp=cur_temp if is_current else None,
+                current_wind_kmh=cur_wind if is_current else None,
             )
         )
 
