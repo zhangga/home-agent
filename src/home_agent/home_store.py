@@ -1,6 +1,6 @@
 """Deterministic household fact store backed by SQLite (WAL mode).
 
-Stores structured household facts and shared notes plus relays, room fallback
+Stores the 4 structured household fact categories plus relays, room fallback
 announcements, and lightweight global household settings. Safe for concurrent
 access from multiple standard SuperAgent instances (`homeagent`, member
 instances, and the local admin service).
@@ -19,15 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from .cn_calendar import WEEKDAY_NAMES_ZH, classify_cn_day, parse_date_input, parse_weekday
-from .school_notice import (
-    EFFECTIVE_BREAKS, SUPPRESSED_PICKUPS, apply_school_changes, change_school_status, migrate_dismissal_keys,
-)
 from .weather import DEFAULT_CITY, DayWeather, WeatherForecast
 
 DEFAULT_DB_PATH = Path.home() / ".home-agent" / "household.db"
 
 VALID_ROLES = frozenset({"parent", "adult", "child"})
-FAMILY_NOTE_CATEGORIES = ("general", "study", "dictation")
 VALID_SCHEDULE_KINDS = frozenset({"event", "reminder", "todo"})
 VALID_SCHEDULE_STATUSES = frozenset({"active", "done", "cancelled"})
 VALID_SCHEDULE_CHANNELS = frozenset({"none", "auto", "weixin", "room"})
@@ -85,7 +81,6 @@ CREATE TABLE IF NOT EXISTS schedules (
     next_notify_at TEXT,
     last_notified_at TEXT,
     notes TEXT NOT NULL DEFAULT '',
-    school_key TEXT NOT NULL DEFAULT '',
     created_by TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -103,18 +98,6 @@ CREATE TABLE IF NOT EXISTS list_items (
     source TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS family_notes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    category TEXT NOT NULL,
-    title TEXT NOT NULL,
-    content TEXT NOT NULL,
-    note_date TEXT NOT NULL,
-    added_by TEXT NOT NULL,
-    source TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    UNIQUE(note_date, category, title, content)
 );
 
 CREATE TABLE IF NOT EXISTS relays (
@@ -173,9 +156,6 @@ CREATE TABLE IF NOT EXISTS course_breaks (
     end_date TEXT NOT NULL,
     pause_school INTEGER NOT NULL DEFAULT 1,
     pause_extracurricular INTEGER NOT NULL DEFAULT 0,
-    source TEXT NOT NULL DEFAULT '',
-    schedule_id INTEGER,
-    resume_schedule_id INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -187,8 +167,6 @@ CREATE TABLE IF NOT EXISTS course_day_overrides (
     kind TEXT NOT NULL DEFAULT 'note',
     extra_note TEXT NOT NULL DEFAULT '',
     use_weekday INTEGER,
-    source TEXT NOT NULL DEFAULT '',
-    schedule_id INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -213,7 +191,6 @@ CREATE TABLE IF NOT EXISTS auto_capture_records (
 CREATE INDEX IF NOT EXISTS idx_schedules_notify ON schedules(status, next_notify_at);
 CREATE INDEX IF NOT EXISTS idx_relays_status ON relays(status, send_after);
 CREATE INDEX IF NOT EXISTS idx_list_items_list ON list_items(list_name, checked);
-CREATE INDEX IF NOT EXISTS idx_family_notes_date ON family_notes(note_date, id);
 CREATE INDEX IF NOT EXISTS idx_room_ann_status ON room_announcements(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_course_entries_member ON course_entries(member_id, weekday, category);
 CREATE INDEX IF NOT EXISTS idx_course_breaks_dates ON course_breaks(start_date, end_date);
@@ -256,16 +233,6 @@ def to_utc_epoch(dt: datetime) -> float:
 
 def _normalize_key(text: str) -> str:
     return " ".join(text.strip().lower().split())
-
-
-def _family_note_date(value: str) -> str:
-    # Reject basic ISO dates and ISO week dates also accepted by fromisoformat().
-    try:
-        if isinstance(value, str) and date.fromisoformat(value).isoformat() == value:
-            return value
-    except ValueError:
-        pass
-    raise ValueError("note_date 必须为有效的 YYYY-MM-DD 日期")
 
 
 def _clean_aliases(aliases: list[str] | None) -> list[str]:
@@ -386,26 +353,9 @@ class HouseholdStore:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
-            # Serialize schema upgrades across concurrently starting MCP clients.
-            conn.execute("BEGIN IMMEDIATE")
-            text_column = "TEXT NOT NULL DEFAULT ''"
-            for table, additions in (
-                ("list_items", {"source": text_column}),
-                ("schedules", {"school_key": text_column}),
-                ("course_breaks", {"source": text_column, "schedule_id": "INTEGER", "resume_schedule_id": "INTEGER"}),
-                ("course_day_overrides", {"source": text_column, "schedule_id": "INTEGER"}),
-            ):
-                columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
-                for name, definition in additions.items():
-                    if name not in columns:
-                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
-            for table in ("course_breaks", "course_day_overrides"):
-                conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_schedule ON {table}(schedule_id)")
-            migrate_dismissal_keys(conn)
-            conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_school_event ON schedules(target_member_id,school_key) "
-                "WHERE source='school_notice' AND school_key<>''"
-            )
+            list_cols = {row["name"] for row in conn.execute("PRAGMA table_info(list_items)").fetchall()}
+            if "source" not in list_cols:
+                conn.execute("ALTER TABLE list_items ADD COLUMN source TEXT NOT NULL DEFAULT ''")
             now = format_iso(local_now())
             defaults = {
                 "guest_mode": "0",
@@ -761,8 +711,6 @@ class HouseholdStore:
                 existing = conn.execute("SELECT * FROM schedules WHERE id = ?", (schedule_id,)).fetchone()
                 if existing is None:
                     raise ValueError(f"找不到编号为 {schedule_id} 的日程或提醒")
-                if existing["source"] == "school_notice" and existing["school_key"]:
-                    raise ValueError("学校日程与课表联动，请通过 save_family_notes 的 school_changes 同步更正")
                 conn.execute(
                     """
                     UPDATE schedules
@@ -823,7 +771,7 @@ class HouseholdStore:
         from_time: str | None = None,
         to_time: str | None = None,
     ) -> list[dict[str, Any]]:
-        clauses: list[str] = [f"id NOT IN ({SUPPRESSED_PICKUPS})"]
+        clauses: list[str] = []
         params: list[Any] = []
         if status and status != "all":
             clauses.append("status = ?")
@@ -862,19 +810,21 @@ class HouseholdStore:
         return filtered
 
     def update_schedule_status(self, schedule_id: int, status: str) -> dict[str, Any] | None:
-        if status not in VALID_SCHEDULE_STATUSES and status != "delete":
+        if status == "delete":
+            with self._connect() as conn:
+                row = conn.execute("SELECT * FROM schedules WHERE id = ?", (schedule_id,)).fetchone()
+                if row is None:
+                    return None
+                removed = self._row_to_schedule(row)
+                conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
+            return {**removed, "status": "deleted"}
+        if status not in VALID_SCHEDULE_STATUSES:
             raise ValueError(f"status 必须为 {sorted(VALID_SCHEDULE_STATUSES | {'delete'})} 之一")
         now = format_iso(local_now())
         with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM schedules WHERE id = ?", (schedule_id,)).fetchone()
             if row is None:
                 return None
-            if row["source"] == "school_notice":
-                change_school_status(conn, row, status, now)
-            if status == "delete":
-                conn.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
-                return {**self._row_to_schedule(row), "status": "deleted"}
             next_notify = row["next_notify_at"]
             if status != "active":
                 next_notify = None
@@ -915,10 +865,9 @@ class HouseholdStore:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 rows = conn.execute(
-                    f"""
+                    """
                     SELECT * FROM schedules
                     WHERE status = 'active' AND channel != 'none' AND next_notify_at IS NOT NULL
-                      AND id NOT IN ({SUPPRESSED_PICKUPS})
                     ORDER BY next_notify_at ASC, id ASC
                     """
                 ).fetchall()
@@ -1089,118 +1038,6 @@ class HouseholdStore:
                 [checked_val, checked_by, now, *unique_ids],
             )
             return cur.rowcount
-
-    # ------------------------------------------------------------------
-    # Shared reference material (never included in list reminders or briefings)
-    # ------------------------------------------------------------------
-    def save_family_notes(
-        self, notes: list[dict[str, Any]], *, added_by: str, source: str,
-    ) -> list[dict[str, Any]]:
-        saved, _ = self.save_family_material(notes, added_by=added_by, source=source)
-        return saved
-
-    def save_family_material(
-        self, notes: list[dict[str, Any]], *, added_by: str, source: str,
-        school_changes: list[dict] | None = None, member: str | None = None,
-    ) -> tuple[list[dict], dict]:
-        """Save the reviewed text and any linked calendar changes in one transaction."""
-        if not isinstance(notes, list) or not 1 <= len(notes) <= 50:
-            raise ValueError("notes 必须是包含 1–50 条家庭资料的数组")
-        child_id = None
-        if school_changes is not None:
-            children = [m for m in self.list_members() if m["role"] == "child"]
-            if member is not None:
-                if not isinstance(member, str) or not member.strip():
-                    raise ValueError("请指定已登记的孩子")
-                children = [m for m in children if member.strip() in (m["id"], m["name"], *m["aliases"])]
-            if len(children) != 1:
-                raise ValueError("请先核对学校通知对应的孩子，使用已登记的唯一姓名或编号")
-            child_id = children[0]["id"]
-        now = local_now()
-        today = now.date().isoformat()
-        unique: dict[tuple[str, str, str, str], None] = {}
-        for note in notes:
-            if not isinstance(note, dict) or note.keys() - {"category", "title", "content", "note_date"}:
-                raise ValueError("家庭资料仅支持 category、title、content 和 note_date")
-            category = note.get("category")
-            if category not in FAMILY_NOTE_CATEGORIES:
-                raise ValueError("category 必须为 general、study 或 dictation")
-            title, content = note.get("title"), note.get("content")
-            if not isinstance(title, str) or not 1 <= len(title.strip()) <= 120:
-                raise ValueError("title 必须为 1–120 字的标题")
-            if not isinstance(content, str) or not 1 <= len(content.strip()) <= 1200:
-                raise ValueError("content 必须为 1–1200 字的摘要")
-            note_date = _family_note_date(note.get("note_date", today))
-            unique[note_date, category, title.strip(), content.strip()] = None
-
-        saved = []
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            for key in unique:
-                conn.execute(
-                    """
-                    INSERT INTO family_notes(note_date, category, title, content, added_by, source, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(note_date, category, title, content) DO NOTHING
-                    """,
-                    (*key, added_by.strip(), source.strip(), format_iso(now)),
-                )
-                row = conn.execute(
-                    "SELECT * FROM family_notes WHERE note_date=? AND category=? AND title=? AND content=?",
-                    key,
-                ).fetchone()
-                saved.append(dict(row))
-            school = apply_school_changes(conn, school_changes, child_id, added_by, now) if child_id else {}
-        return saved, school
-
-    def find_family_notes(
-        self, *, category: str | None = None, query: str | None = None,
-        note_date: str | None = None, limit: int = 20, offset: int = 0,
-    ) -> list[dict[str, Any]]:
-        """Match any literal keyword, prioritizing more hits and newer material."""
-        if type(limit) is not int or not 1 <= limit <= 50:
-            raise ValueError("limit 必须为 1–50 的整数")
-        if type(offset) is not int or not 0 <= offset < 2**63:
-            raise ValueError("offset 必须为非负整数")
-        if query is not None and not isinstance(query, str):
-            raise ValueError("query 必须为字符串")
-        terms = list(dict.fromkeys((query or "").split()))
-        params: list[Any] = []
-        clauses = []
-        if category == "study":
-            clauses.append("category IN ('study', 'dictation')")
-        elif category is not None:
-            if category not in FAMILY_NOTE_CATEGORIES:
-                raise ValueError("category 必须为 general、study 或 dictation")
-            clauses.append("category = ?")
-            params.append(category)
-        if note_date is not None:
-            clauses.append("note_date = ?")
-            params.append(_family_note_date(note_date))
-        where = "WHERE " + " AND ".join(clauses) if clauses else ""
-        sql = "SELECT * FROM family_notes"
-        order = "note_date DESC, id DESC"
-        if terms:
-            placeholders = ", ".join("(?)" for _ in terms)
-            sql = f"""
-                WITH keywords(term) AS (VALUES {placeholders})
-                SELECT n.* FROM family_notes n JOIN keywords k
-                ON instr(n.title, k.term) OR instr(n.content, k.term)
-            """
-            where += " GROUP BY n.id"
-            order = "COUNT(*) DESC, " + order
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"{sql} {where} ORDER BY {order} LIMIT ? OFFSET ?",
-                [*terms, *params, limit, offset],
-            )
-            return [dict(row) for row in rows]
-
-    def delete_family_note(self, note_id: int) -> bool:
-        if type(note_id) is not int or not 0 < note_id < 2**63:
-            raise ValueError("note_id 必须为正整数")
-        with self._connect() as conn:
-            return conn.execute("DELETE FROM family_notes WHERE id=?", (note_id,)).rowcount > 0
 
     # ------------------------------------------------------------------
     # 5. Relays (5s cancelable delayed delivery + status tracking)
@@ -1528,8 +1365,6 @@ class HouseholdStore:
             "end_date": row["end_date"],
             "pause_school": bool(row["pause_school"]),
             "pause_extracurricular": bool(row["pause_extracurricular"]),
-            "source": row["source"],
-            "schedule_id": row["schedule_id"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -1541,8 +1376,6 @@ class HouseholdStore:
             "member_id": row["member_id"],
             "target_date": row["target_date"],
             "kind": row["kind"],
-            "source": row["source"],
-            "schedule_id": row["schedule_id"],
             "extra_note": row["extra_note"],
             "use_weekday": uw,
             "use_weekday_zh": WEEKDAY_NAMES_ZH.get(uw, "") if isinstance(uw, int) else "",
@@ -1883,50 +1716,19 @@ class HouseholdStore:
             if member and str(member).strip():
                 mid, _ = self._resolve_course_member_id(member)
                 rows = conn.execute(
-                    f"SELECT * FROM ({EFFECTIVE_BREAKS}) WHERE member_id IN ('', ?) ORDER BY start_date ASC, id ASC",
+                    "SELECT * FROM course_breaks WHERE member_id IN ('', ?) ORDER BY start_date ASC, id ASC",
                     (mid,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    f"{EFFECTIVE_BREAKS} ORDER BY start_date ASC, id ASC"
+                    "SELECT * FROM course_breaks ORDER BY start_date ASC, id ASC"
                 ).fetchall()
         return [self._row_to_break(r) for r in rows]
 
     def delete_course_break(self, break_id: int) -> bool:
-        return self._delete_course_exception("course_breaks", break_id)
-
-    def _delete_course_exception(self, table: str, item_id: int) -> bool:
-        if table not in ("course_breaks", "course_day_overrides"):
-            raise ValueError("未知课表调整")
         with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(f"SELECT * FROM {table} WHERE id=?", (int(item_id),)).fetchone()
-            if not row:
-                return False
-            if row["source"] == "school_notice":
-                event = conn.execute("SELECT * FROM schedules WHERE id=? AND source='school_notice'",
-                                     (row["schedule_id"],)).fetchone()
-                if event:
-                    change_school_status(conn, event, "delete", format_iso(local_now()))
-                    conn.execute("DELETE FROM schedules WHERE id=?", (event["id"],))
-                    return True
-            conn.execute(f"DELETE FROM {table} WHERE id=?", (row["id"],))
-        return True
-
-    def resume_course_break(self, break_id: int, resume_date: str) -> dict[str, Any]:
-        if type(break_id) is not int or not 0 < break_id < 2**63:
-            raise ValueError("请指定假期编号")
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(f"SELECT * FROM ({EFFECTIVE_BREAKS}) WHERE id=?", (break_id,)).fetchone()
-            if not row or row["end_date"] or row["source"] != "school_notice":
-                raise ValueError("请指定结束日期待定的学校假期")
-            # A later notice can move this return using the same calendar key.
-            apply_school_changes(
-                conn, [{"kind": "return", "date": resume_date, "title": "正式复课"}],
-                row["member_id"], "家人", local_now(), resume_id=break_id,
-            )
-            return self._row_to_break(conn.execute("SELECT * FROM course_breaks WHERE id=?", (break_id,)).fetchone())
+            cur = conn.execute("DELETE FROM course_breaks WHERE id = ?", (int(break_id),))
+        return cur.rowcount > 0
 
     def upsert_course_day_override(
         self,
@@ -1975,10 +1777,7 @@ class HouseholdStore:
         to_date: str | date | None = None,
         member: str | None = None,
     ) -> list[dict[str, Any]]:
-        clauses: list[str] = [
-            "(schedule_id IS NULL OR schedule_id IN "
-            f"(SELECT id FROM schedules WHERE status='active' AND id NOT IN ({SUPPRESSED_PICKUPS})))"
-        ]
+        clauses: list[str] = []
         params: list[Any] = []
         if from_date is not None:
             clauses.append("target_date >= ?")
@@ -1993,14 +1792,15 @@ class HouseholdStore:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM course_day_overrides{where} ORDER BY target_date ASC, "
-                "(SELECT due_at FROM schedules WHERE id=course_day_overrides.schedule_id), id ASC",
+                f"SELECT * FROM course_day_overrides{where} ORDER BY target_date ASC, id ASC",
                 params,
             ).fetchall()
         return [self._row_to_override(r) for r in rows]
 
     def delete_course_day_override(self, override_id: int) -> bool:
-        return self._delete_course_exception("course_day_overrides", override_id)
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM course_day_overrides WHERE id = ?", (int(override_id),))
+        return cur.rowcount > 0
 
     def _display_member_name(self, member_id: str) -> str:
         resolved = self.resolve_member(member_id)
@@ -2032,21 +1832,8 @@ class HouseholdStore:
         settings = self.get_timetable_settings()
 
         all_courses = self.list_courses(include_disabled=False)
-        active_breaks = [
-            b for b in self.list_course_breaks()
-            if b["start_date"] <= iso and (not b["end_date"] or iso <= b["end_date"])
-        ]
+        all_breaks = self.list_course_breaks()
         day_overrides = self.list_course_day_overrides(from_date=iso, to_date=iso)
-
-        # A timetable imported before any member existed uses the placeholder
-        # "child". Resolve it for this plan only, never rewrite the original.
-        if any(c["member_id"] == "child" for c in all_courses):
-            members = self.list_members()
-            children = [m["id"] for m in members if m["role"] == "child"]
-            if len(children) == 1 and not any(m["id"] == "child" for m in members):
-                for entry in all_courses + day_overrides + active_breaks:
-                    if entry["member_id"] == "child":
-                        entry["member_id"] = children[0]
 
         if member and str(member).strip():
             mid, _ = self._resolve_course_member_id(member)
@@ -2056,9 +1843,9 @@ class HouseholdStore:
             for c in all_courses:
                 if c["member_id"] not in seen_ids:
                     seen_ids.append(c["member_id"])
-            for entry in day_overrides + active_breaks:
-                if entry["member_id"] and entry["member_id"] not in seen_ids:
-                    seen_ids.append(entry["member_id"])
+            for ov in day_overrides:
+                if ov["member_id"] and ov["member_id"] not in seen_ids:
+                    seen_ids.append(ov["member_id"])
             if not seen_ids:
                 default_mid, _ = self._resolve_course_member_id(None)
                 seen_ids = [default_mid]
@@ -2072,7 +1859,10 @@ class HouseholdStore:
             mname = self._display_member_name(mid)
             m_courses = [c for c in all_courses if c["member_id"] == mid]
             has_any_school = any(c["category"] == "school" for c in m_courses)
-            m_breaks = [b for b in active_breaks if b["member_id"] in ("", mid)]
+            m_breaks = [
+                b for b in all_breaks
+                if b["start_date"] <= iso <= b["end_date"] and b["member_id"] in ("", mid)
+            ]
             m_overrides = [ov for ov in day_overrides if ov["member_id"] in ("", mid)]
 
             skip_all = any(ov["kind"] == "skip_all" for ov in m_overrides)
@@ -2143,15 +1933,11 @@ class HouseholdStore:
                     if line not in seen_notes:
                         seen_notes.add(line)
                         special_notes.append(line)
-            if not skip_all:
-                for ov in m_overrides:
-                    note = ov["extra_note"].strip()
-                    if ov["source"] == "school_notice" and note:
-                        # An assembly can replace regular classes even on a Sunday.
-                        uses_weekday_time = True
-                    if note and note not in seen_notes:
-                        seen_notes.add(note)
-                        special_notes.append(note)
+            for ov in m_overrides:
+                note = ov["extra_note"].strip()
+                if note and note not in seen_notes:
+                    seen_notes.add(note)
+                    special_notes.append(note)
 
             if cal.is_school_day and (school_courses or adjusted_unmapped):
                 uses_weekday_time = True
@@ -2188,7 +1974,7 @@ class HouseholdStore:
 
             if special_notes:
                 if not seg_parts:
-                    seg_parts.append(f"{mname}特别提醒：{'，'.join(special_notes)}")
+                    seg_parts.append(f"{mname}今日特别提醒：{'，'.join(special_notes)}")
                 else:
                     seg_parts.append(f"特别提醒：{'，'.join(special_notes)}")
 
@@ -2492,45 +2278,12 @@ class HouseholdStore:
                 "title": s["title"],
                 "kind": s["kind"],
                 "time": hhmm,
-                "source": s["source"],
-                "all_day": s["source"] == "school_notice" and hhmm == "00:00",
                 "target_member_id": s["target_member_id"],
                 "target_member_name": target_name,
                 "notes": s["notes"],
             })
         matched.sort(key=lambda x: (x["time"], x["id"]))
         return matched
-
-    def _briefing_schedules(self, day: date, plan: dict[str, Any]) -> list[dict[str, Any]]:
-        # A school item has two projections. Muting the timetable for one child
-        # must not let the same item through the calendar part of a briefing.
-        muted = {
-            mp["member_id"] for mp in plan["member_plans"]
-            if any(ov["kind"] == "skip_all" for ov in mp["day_overrides"])
-        }
-        return [s for s in self.schedules_for_date(day)
-                if s["source"] != "school_notice" or s["target_member_id"] not in muted]
-
-    @staticmethod
-    def _briefing_schedule_lines(
-        schedules: list[dict[str, Any]], announced_plans: list[dict[str, Any]],
-    ) -> tuple[list[str], list[str]]:
-        """Render only events not already included in the spoken timetable."""
-        covered = {
-            (mp["member_id"], ov["schedule_id"])
-            for mp in announced_plans for ov in mp["day_overrides"]
-            if ov["source"] == "school_notice" and ov["extra_note"].strip() in mp["special_notes"]
-        }
-        spoken, written = [], []
-        for s in schedules:
-            if s["source"] == "school_notice" and (s["target_member_id"], s["id"]) in covered:
-                continue
-            who = s["target_member_name"] if s["target_member_name"] != "全家" else ""
-            clock = "" if s["all_day"] else HouseholdStore._spoken_clock_zh(s["time"])
-            when = "" if s["all_day"] else f"{s['time']} "
-            spoken.append(f"{clock}{who}{s['title']}")
-            written.append(f"  · {when}{s['title']}" + (f"（{who}）" if who else ""))
-        return spoken, written
 
     @staticmethod
     def _spoken_clock_zh(hhmm: str) -> str:
@@ -2602,10 +2355,7 @@ class HouseholdStore:
         course_segments = list(course_plan.get("spoken_segments") or []) if include_courses else []
 
         # 3. Schedules for the day
-        day_schedules = self._briefing_schedules(d, course_plan) if settings["morning_include_schedules"] else []
-        sched_bits, sched_lines = self._briefing_schedule_lines(
-            day_schedules, course_plan["member_plans"] if include_courses else [],
-        )
+        day_schedules = self.schedules_for_date(d) if settings["morning_include_schedules"] else []
 
         # 4. Unchecked shared lists (optional for morning voice)
         unchecked_lists = self.get_lists(include_checked=False) if settings["morning_include_lists"] else {}
@@ -2617,9 +2367,13 @@ class HouseholdStore:
             spoken_parts.append(weather_dict["spoken_summary"])
         if course_segments:
             spoken_parts.extend(course_segments)
-        if sched_bits:
-            tail = f"等共{len(sched_bits)}项安排" if len(sched_bits) > 4 else ""
-            spoken_parts.append(f"{day_label}日程：{'，'.join(sched_bits[:4])}{tail}。")
+        if day_schedules:
+            sched_bits = []
+            for s in day_schedules[:4]:
+                who = "" if s["target_member_name"] in ("全家", "") else f"{s['target_member_name']}"
+                sched_bits.append(f"{self._spoken_clock_zh(s['time'])}{who}{s['title']}")
+            tail = f"等共{len(day_schedules)}项安排" if len(day_schedules) > 4 else ""
+            spoken_parts.append(f"{day_label}日程：{'，'.join(sched_bits)}{tail}。")
         if list_count > 0:
             first_list_name = next(iter(unchecked_lists))
             first_items = [x["content"] for x in unchecked_lists[first_list_name][:3]]
@@ -2638,9 +2392,11 @@ class HouseholdStore:
             wx_lines.append(f"🌤 天气：{weather_dict['compact_summary']}")
         if course_segments:
             wx_lines.append(f"📚 课程：{' '.join(course_segments)}")
-        if sched_lines:
+        if day_schedules:
             wx_lines.append("📅 日程：")
-            wx_lines.extend(sched_lines[:8])
+            for s in day_schedules[:8]:
+                who = f"（{s['target_member_name']}）" if s["target_member_name"] not in ("全家", "") else ""
+                wx_lines.append(f"  · {s['time']} {s['title']}{who}")
         if list_count > 0:
             for lname, entries in unchecked_lists.items():
                 joined = "、".join(
@@ -2650,16 +2406,13 @@ class HouseholdStore:
                 wx_lines.append(f"🛒 {lname}：{joined}{extra}")
         weixin_text = "\n".join(wx_lines) if len(wx_lines) > 1 else ""
 
-        # A school break can cover official makeup days. A sibling's classes or
-        # a timed school event still need the earlier slot, even with courses off.
-        school_break = any(
-            b["pause_school"] for mp in course_plan["member_plans"] for b in mp["active_breaks"]
-        )
-        school_event = any(s["source"] == "school_notice" and not s["all_day"] for s in day_schedules)
-        if school_event or (cal.is_school_day and not school_break):
+        # Broadcast timing reuses timetable's weekday/weekend times
+        if cal.is_school_day and (include_courses or day_schedules):
             broadcast_time = tt_settings["weekday_time"]
         elif include_courses:
             broadcast_time = course_plan["broadcast_time"]
+        elif cal.is_school_day:
+            broadcast_time = tt_settings["weekday_time"]
         else:
             broadcast_time = tt_settings["weekend_time"]
 
@@ -2806,18 +2559,12 @@ class HouseholdStore:
         special_notes: list[str] = []
         if include_courses:
             for mp in course_plan.get("member_plans") or []:
-                school_notices = {
-                    ov["extra_note"].strip() for ov in mp["day_overrides"] if ov["source"] == "school_notice"
-                }
                 for note in mp.get("special_notes") or []:
-                    if note not in school_notices and note not in special_notes:
+                    if note not in special_notes:
                         special_notes.append(note)
 
         # 3. Tomorrow's schedules
-        tomorrow_schedules = self._briefing_schedules(d, course_plan) if settings["bedtime_include_schedules"] else []
-        sched_bits, sched_lines = self._briefing_schedule_lines(
-            tomorrow_schedules, course_plan["member_plans"] if include_courses else [],
-        )
+        tomorrow_schedules = self.schedules_for_date(d) if settings["bedtime_include_schedules"] else []
 
         # 4. Unchecked shared lists (e.g. grocery items still to buy)
         unchecked_lists = self.get_lists(include_checked=False) if settings["bedtime_include_lists"] else {}
@@ -2834,9 +2581,16 @@ class HouseholdStore:
                 sections.append(f"🎒 明日带物/穿搭：{'；'.join(special_notes)}")
             sections.append(f"📚 明日课程：{' '.join(course_segments)}")
             spoken_parts.extend(course_segments)
-        if sched_lines:
-            sections.append("\n".join(["📅 明日日程：", *sched_lines[:8]]))
-            spoken_parts.append(f"明天有{'，'.join(sched_bits[:4])}。")
+        if tomorrow_schedules:
+            lines = ["📅 明日日程："]
+            spoken_sched = []
+            for s in tomorrow_schedules[:8]:
+                who = f"（{s['target_member_name']}）" if s["target_member_name"] not in ("全家", "") else ""
+                lines.append(f"  · {s['time']} {s['title']}{who}")
+                if len(spoken_sched) < 4:
+                    spoken_sched.append(f"{self._spoken_clock_zh(s['time'])}{s['title']}")
+            sections.append("\n".join(lines))
+            spoken_parts.append(f"明天有{'，'.join(spoken_sched)}。")
         if list_count > 0:
             list_lines = ["🛒 待办清单未买项："]
             first_list_name = next(iter(unchecked_lists))

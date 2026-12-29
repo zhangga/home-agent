@@ -8,7 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from home_agent.home_mcp_setup import MEMBER_RULE_MD, MIKE_RULE_MD, main, mount_instance, setup_mike_instance
+from home_agent.home_mcp_setup import main, setup_mike_instance
 
 
 class HomeMcpSetupTest(unittest.TestCase):
@@ -100,68 +100,6 @@ class HomeMcpSetupTest(unittest.TestCase):
                 self.assertEqual(main(["--ovsa-dir", str(self.root), "mount", *args, "--dry-run"]), 0)
                 self.assertIn(".codex/config.toml", out.getvalue())
                 self.assert_untouched()
-
-    def test_remount_upgrades_legacy_rules_and_preserves_other_instructions(self):
-        for runtime, relative in (("codex", "AGENTS.md"), ("agy", ".agents/rules/home-agent.md")):
-            for actor, template in (("alice", MEMBER_RULE_MD), ("mike", MIKE_RULE_MD)):
-                with self.subTest(runtime=runtime, actor=actor):
-                    workspace = self.root / runtime / actor
-                    rules = workspace / relative
-                    rules.parent.mkdir(parents=True)
-                    prefix = "# 自定义要求\n这里也提到 home_agent MCP。\n\n"
-                    suffix = "7. **额外要求**：不要修改。\n\n## 本地设置\n保留原文。"
-                    # Before the course and briefing tools, there were fewer numbered rules.
-                    old = template.splitlines()[:7]
-                    old.insert(6, "2. **私人偏好**：保留自定义行。")
-                    if actor == "alice":
-                        old.append("3. **保持私聊边界**：普通个人私聊留在个人空间，不要把与家庭共享无关的私事写入家庭事实库。")
-                    original = prefix + "\n".join(old) + "\n" + suffix
-                    rules.write_text(original)
-                    options = dict(
-                        workspace=workspace, runtime=runtime, actor=actor,
-                        source="voice" if actor == "mike" else "weixin",
-                        db_path=self.root / "household.db", ovsa_dir=self.root, launcher=self.root / "launcher",
-                    )
-                    mount_instance(**options, dry_run=True)
-                    self.assertEqual(rules.read_text(), original)
-                    mount_instance(**options)
-                    updated = rules.read_text()
-                    self.assertTrue(updated.startswith(prefix))
-                    self.assertTrue(updated.endswith(suffix))
-                    self.assertIn(template, updated)
-                    self.assertEqual(updated.count(template.splitlines()[0]), 1)
-                    self.assertEqual(updated.count(template.splitlines()[6]), 1)
-                    self.assertIn("2. **私人偏好**：保留自定义行。", updated)
-                    self.assertNotIn("3. **保持私聊边界**", updated)
-                    mount_instance(**options)
-                    self.assertEqual(rules.read_text(), updated)
-
-    def test_remount_refreshes_managed_section_beside_custom_mcp_reference(self):
-        workspace = self.root / "custom"
-        workspace.mkdir()
-        rules = workspace / "AGENTS.md"
-        prefix = "# 工作空间\n请使用 home_agent MCP。"
-        rules.write_text(prefix)
-        options = dict(
-            workspace=workspace, runtime="codex", actor="alice", source="weixin",
-            db_path=self.root / "household.db", ovsa_dir=self.root, launcher=self.root / "launcher",
-        )
-        with patch("home_agent.home_mcp_setup.MEMBER_RULE_MD", "# 旧版模板\n"):
-            mount_instance(**options)
-        mount_instance(**options)
-        updated = rules.read_text()
-        self.assertTrue(updated.startswith(prefix))
-        self.assertNotIn("旧版模板", updated)
-        self.assertIn(MEMBER_RULE_MD, updated)
-        # Don't replace an ambiguous range, or partially update its configuration.
-        config = workspace / ".codex/config.toml"
-        config.write_text("# untouched\n")
-        broken = updated.replace("<!-- END home-agent managed rules -->", "")
-        rules.write_text(broken)
-        with self.assertRaisesRegex(ValueError, "家庭规则标记"):
-            mount_instance(**options)
-        self.assertEqual(rules.read_text(), broken)
-        self.assertEqual(config.read_text(), "# untouched\n")
 
     def test_dry_run_previews_other_runtime_without_writes(self):
         info = self.setup_mike(runtime="codex", model="requested", dry_run=True)

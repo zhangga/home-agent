@@ -234,35 +234,6 @@ def _household_routes(
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=503)
 
-    @app.get("/api/household/notes")
-    async def household_notes(
-        category: str | None = None, query: str | None = None, limit: int = 20, offset: int = 0,
-    ):
-        try:
-            find = need_store().find_family_notes
-            if not 1 <= limit <= 50:
-                raise ValueError("limit 必须为 1–50 的整数")
-            filters = {"category": category, "query": query}
-            notes = await asyncio.to_thread(find, **filters, limit=min(limit + 1, 50), offset=offset)
-            has_more = len(notes) > limit
-            if len(notes) == limit == 50:
-                has_more = bool(await asyncio.to_thread(find, **filters, limit=1, offset=offset + limit))
-            return {"notes": notes[:limit], "has_more": has_more}
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except RuntimeError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=503)
-
-    @app.delete("/api/household/notes/{note_id}")
-    async def household_note_delete(note_id: int):
-        try:
-            deleted = await asyncio.to_thread(need_store().delete_family_note, note_id)
-            return {"deleted": deleted}
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except RuntimeError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=503)
-
     @app.post("/api/household/guest-mode")
     async def household_guest(request: Request):
         body = await _payload(request)
@@ -496,18 +467,6 @@ def _household_routes(
                 pause_school=bool(body.get("pause_school", True)),
                 pause_extracurricular=bool(body.get("pause_extracurricular", False)),
             )
-        except ValueError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except RuntimeError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=503)
-
-    @app.post("/api/household/timetable/breaks/{break_id}/resume")
-    async def household_timetable_resume(break_id: int, request: Request):
-        body = await _payload(request)
-        if not body or set(body) != {"resume_date"}:
-            return JSONResponse({"error": "请指定复课日期。"}, status_code=400)
-        try:
-            return await asyncio.to_thread(need_store().resume_course_break, break_id, body["resume_date"])
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except RuntimeError as exc:

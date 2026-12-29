@@ -154,13 +154,6 @@
   min-width: 0;
   flex: 1;
 }
-.hh-schedule {
-  flex-wrap: wrap;
-}
-.hh-schedule .hh-row-main {
-  flex-basis: min(100%, 260px);
-  overflow-wrap: anywhere;
-}
 .hh-meta {
   display: flex;
   flex-wrap: wrap;
