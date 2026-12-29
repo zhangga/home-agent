@@ -836,8 +836,11 @@ class Step2StandardVoiceTest(unittest.TestCase):
             "version": 1,
         }), encoding="utf-8")
         repo = Path(__file__).resolve().parents[1]
+        family = ovsa_dir / "family.conf"
+        family.write_text('{"url":"http://127.0.0.1:1933","account":"house","user":"family"}', encoding="utf-8")
         info = setup_mike_instance(
             ovsa_dir=ovsa_dir,
+            ov_config=family,
             db_path=self.root / "household.db",
             socket_path=self.root / "home-voice.sock",
             repo_root=repo,
@@ -852,6 +855,7 @@ class Step2StandardVoiceTest(unittest.TestCase):
         self.assertEqual(mike_cfg["primaryRuntime"], "agy")
         self.assertEqual(mike_cfg["model"], "agy:example-fast-low")
         self.assertEqual(mike_cfg["channel"], "home-voice")
+        self.assertEqual(mike_cfg["ovConfig"], str(family))
         self.assertEqual(mike_cfg["externalConnectors"][0]["id"], "home-voice")
         self.assertTrue((ovsa_dir / "workspaces" / "homeagent" / ".agents" / "mcp_config.json").is_file())
         self.assertTrue((ovsa_dir / "souls" / "homeagent.md").is_file())

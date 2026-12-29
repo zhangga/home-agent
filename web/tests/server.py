@@ -129,8 +129,8 @@ with (
     store.upsert_member("kid", "小米", role="child", aliases=["宝宝"], voice_id="B")
     rt = AdminRuntime(Manager(), ov_connected=True, voice_factory=SimulatedVoice)
     fake_ov = SimpleNamespace(
-        ping=lambda: True,
-        write_memory=lambda rec_id, **kw: f"viking://user/default/memories/{kw.get('category', 'preferences')}/auto-capture/{rec_id}.md",
+        read_memories=lambda uris: {},
+        write_memory=lambda rec_id, **kw: f"viking://user/family.test/memories/{kw['category']}/auto-capture/{rec_id}.md",
         delete_memory=lambda _uri: True,
     )
     fake_extractor = SimpleNamespace(extract=lambda *a, **kw: empty_extraction())

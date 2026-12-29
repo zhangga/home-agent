@@ -10,28 +10,40 @@ from contextlib import closing
 from itertools import groupby
 from pathlib import Path
 
-from .family_notes import FamilyNotes
+from .family_notes import FamilyNotes, migration_lock_path, note_fields
 from .home_store import DEFAULT_DB_PATH
 
 
 def _migrate(db: sqlite3.Connection, notes: FamilyNotes) -> int:
     db.row_factory = sqlite3.Row
-    # Finish reading before any network call, without holding a SQLite transaction.
-    rows = db.execute("SELECT * FROM family_notes ORDER BY added_by, source, id").fetchall()
-    for (author, source), group in groupby(rows, lambda r: (r["added_by"], r["source"])):
-        entries = list(group)
-        for start in range(0, len(entries), 50):
-            batch = entries[start:start + 50]
-            fields = ("category", "title", "content", "note_date")
-            records = [{k: row[k] for k in fields} for row in batch]
-            ids = notes.save(records, added_by=author, source=source)
-            for note_id, note in zip(ids, records, strict=True):
-                saved = notes.get(note_id)
-                if not saved or any(saved.get(k) != v for k, v in note.items()):
-                    raise RuntimeError("家庭资料回读核验失败")
-    # A retry reuses the same OV IDs. Clean up only after every row has been verified.
+    # Take the snapshot under the same lock as all other writers, including
+    # another migration. Never hold a SQLite transaction over network I/O.
+    with notes.mutation():
+        database = db.execute("PRAGMA database_list").fetchone()["file"]
+        rows = db.execute("SELECT * FROM family_notes ORDER BY added_by, source, id").fetchall()
+        if not rows:
+            # A crash between the last SQL commit and releasing the pending batch.
+            with notes.migration_batch(database, []):
+                return 0
+        for (author, source), group in groupby(rows, lambda r: (r["added_by"], r["source"])):
+            entries = list(group)
+            for start in range(0, len(entries), 50):
+                batch = entries[start:start + 50]
+                records = [note_fields(row) for row in batch]
+                with notes.migration_batch(database, records):
+                    ids = notes.save(records, added_by=author, source=source)
+                    for note_id, note in zip(ids, records, strict=True):
+                        saved = notes.get(note_id)
+                        if not saved or note_fields(saved) != note:
+                            raise RuntimeError("家庭资料回读核验失败")
+                    _retire_verified_batch(db, batch)
+    return len(rows)
+
+
+def _retire_verified_batch(db: sqlite3.Connection, batch: list[sqlite3.Row]) -> None:
+    # A later failure must never leave verified rows available for replay.
     with db:
-        for row in rows:
+        for row in batch:
             deleted = db.execute(
                 """DELETE FROM family_notes WHERE id=:id AND category=:category
                    AND title=:title AND content=:content AND note_date=:note_date
@@ -40,7 +52,6 @@ def _migrate(db: sqlite3.Connection, notes: FamilyNotes) -> int:
             )
             if deleted.rowcount != 1:
                 raise RuntimeError("旧资料已变更")
-    return len(rows)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='family_notes'"
             ).fetchone()
             count = db.execute("SELECT COUNT(*) FROM family_notes").fetchone()[0] if exists else 0
-            if not args.apply or not count:
+            if not args.apply or not exists or (not count and not migration_lock_path(args.ovsa_dir, str(path)).exists()):
                 print(f"旧版家庭共享资料共 {count} 条，未做修改。")
             else:
                 moved = _migrate(db, FamilyNotes(ovsa_dir=args.ovsa_dir))

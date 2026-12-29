@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from fastapi.testclient import TestClient
 
+from family_ov_fixture import FamilyOV
 from home_agent.admin_runtime import AdminRuntime
 from home_agent.admin_web import create_app, phone_app
 from home_agent.auto_capture import (
@@ -21,6 +22,7 @@ from home_agent.auto_capture import (
     AutoCaptureExtractor,
     AutoCaptureWorker,
     EXTRACTION_SCHEMA,
+    OpenVikingAutoMemoryClient,
     _extract_json_payload,
     empty_extraction,
     is_meaningful_ambient_text,
@@ -35,36 +37,6 @@ from home_agent.standard_wake import StandardVoiceWake
 from home_agent.voice_session import VoiceSession
 from home_agent.wifi_tls import WifiNetwork
 from ipaddress import IPv4Network
-
-
-class FakeOVClient:
-    def __init__(self):
-        self.files: dict[str, str] = {}
-        self.deleted: list[str] = []
-
-    def ping(self) -> bool:
-        return True
-
-    def write_memory(
-        self,
-        record_id: str,
-        *,
-        category: str,
-        title: str,
-        summary: str,
-        details: str,
-        speaker: str = "家人",
-        about_member: str = "",
-        observed_at: dt.datetime | None = None,
-    ) -> str:
-        uri = f"viking://user/default/memories/{category}/auto-capture/{record_id}.md"
-        self.files[uri] = f"# {title}\n{summary}\n{details}\n"
-        return uri
-
-    def delete_memory(self, uri: str) -> bool:
-        self.deleted.append(uri)
-        self.files.pop(uri, None)
-        return True
 
 
 class FakeExtractor:
@@ -96,7 +68,8 @@ class AutoCaptureTests(unittest.TestCase):
         self.store.upsert_member("kid", "小米", role="child", aliases=["宝宝"], voice_id="B")
         self.settings_path = self.td / "auto-capture.json"
         self.now_mono = 1000.0
-        self.ov = FakeOVClient()
+        self.family = FamilyOV(self, self.td)
+        self.ov = OpenVikingAutoMemoryClient(ovsa_dir=self.td)
         self.route = {"runtimeSource": "live", "runtime": "codex", "model": "test-model", "effort": "low"}
         self.router = Mock(side_effect=lambda: self.route.copy())
 
@@ -351,8 +324,8 @@ class AutoCaptureTests(unittest.TestCase):
         self.assertEqual(enabled_sched["next_notify_at"], "2026-12-30T10:00:00+08:00")
 
         # 5) Soft memory written to isolated OpenViking folder
-        self.assertEqual(len(self.ov.files), 1)
-        ov_uri = next(iter(self.ov.files))
+        self.assertEqual(len(self.family.files), 1)
+        ov_uri = next(iter(self.family.files))
         self.assertIn("/memories/preferences/auto-capture/", ov_uri)
 
         # 6) Approve pending overwrite -> updates item location; then revert -> restores manual location!
@@ -376,8 +349,9 @@ class AutoCaptureTests(unittest.TestCase):
         self.assertEqual(self.store.find_item_locations("备用电池"), [])
         self.assertEqual(self.store.get_lists(list_name="买菜清单"), {})
         self.assertEqual(self.store.list_schedules(), [])
-        self.assertEqual(self.ov.files, {})
-        self.assertEqual(self.ov.deleted, [ov_uri])
+        self.assertEqual(self.family.files, {})
+        deletions = [args["uri"] for method, _, args in self.family.requests if method == "DELETE"]
+        self.assertEqual(deletions, [ov_uri])
 
     def test_guest_mode_pause_idle_trigger_and_retry_buffer(self):
         paused = [False]
@@ -519,6 +493,24 @@ class AutoCaptureTests(unittest.TestCase):
         r = client.post(f"/api/auto-capture/records/{rec_id}/revert", headers=headers, json={})
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["status"], "reverted")
+
+        worker.extractor.payload = dict(empty_extraction(), soft_memories=[
+            dict(category="preferences", title="周末偏好", summary="喜欢到公园散步"),
+        ])
+        worker.observe_ambient("我们周末最喜欢到公园散步")
+        self.assertTrue(client.post("/api/auto-capture/flush", headers=headers, json={}).json()["ok"])
+        records = client.get("/api/auto-capture").json()["records"]
+        memory, = [rec for rec in records if rec["kind"] == "soft_memory"]
+        self.assertEqual(memory["summary"], "喜欢到公园散步")
+        url = f'/api/auto-capture/records/{memory["id"]}/revert'
+        self.family.fail = "fs"
+        self.assertEqual(client.post(url, headers=headers, json={}).status_code, 503)
+        self.assertEqual(client.get("/api/auto-capture").json()["activeAppliedCount"], 1)
+        self.family.fail = None
+        response = client.post(url, headers=headers, json={}).json()
+        self.assertTrue(response["ov_deleted"])
+        self.assertEqual(response["status"], "reverted")
+        self.assertNotIn("周末偏好", str(client.get("/api/auto-capture").json()))
 
         # Paired phone listener must NOT expose /api/auto-capture control endpoints
         net = WifiNetwork("test", "192.0.2.1", IPv4Network("192.0.2.0/24"))

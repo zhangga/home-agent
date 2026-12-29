@@ -36,15 +36,15 @@
 
 | 场景 | 如何选择运行时和模型 |
 |---|---|
-| 首次注册 | 必须同时传 `--runtime` 和 `--model`。支持 `codex` 和 `agy`，模型 ID 从对应运行时的可用列表选择 |
+| 首次注册 | 同时传 `--runtime`、`--model` 和指向已有家庭连接文件的 `--ov-config`。支持 `codex` 和 `agy`，模型 ID 从对应运行时的可用列表选择 |
 | 更新已有麦克 | 省略这两个参数时，优先使用麦克本机 `/ready` 报告的运行时和实际模型。离线时沿用 `~/.ov-superagent/config.json` 中的配置 |
 | 同一运行时换模型 | 只传 `--model` 即可 |
 | 切换运行时 | 同时传 `--runtime` 和 `--model`，避免把原模型交给新的运行时 |
 | 仅挂载家庭工具 | `mount` 只写工作区中的 MCP 配置和规则。找不到实例或无法确定目标运行时时，需显式提供 `--runtime` |
 
 ```bash
-# 首次注册或切换运行时。这里以 Codex 为例，请替换模型ID
-PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup setup-mike --runtime codex --model "模型ID" --dry-run
+# 首次注册。请替换模型 ID，并使用已经准备好的家庭连接文件
+PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup setup-mike --runtime codex --model "模型ID" --ov-config ~/.ov-superagent/data/homeagent/ov.conf --dry-run
 
 # 已有麦克，预览沿用的运行时、模型和挂载位置
 PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup setup-mike --dry-run
@@ -79,9 +79,11 @@ PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup mount homeagent 
 
 #### 家庭共享资料连接和升级
 
-麦克与个人助手都通过 `home-mcp` 使用 `homeagent` 实例指定的 `ovConfig`。未指定路径时使用 `~/.ov-superagent/data/homeagent/ov.conf`。确认此配置属于家庭空间。资料功能使用 OpenViking 0.6.0 的批量写入、内容回读和检索接口。资料服务不可用时不会写本地副本，独立日程、清单等工具仍可使用。
+麦克与个人助手都通过 `home-mcp` 使用 `homeagent` 实例指定的 `ovConfig`。首次注册或补齐缺失的绑定时，使用 `--ov-config` 指向家庭专用连接文件。相对路径从 `~/.ov-superagent` 解析。文件需包含 `url`、`account`、`user` 和服务要求的凭据。同一服务上的家庭用户与个人用户必须分开。脚本不会复制全局连接，也不会静默切换已绑定的路径。资料功能使用 OpenViking 0.6.0 的批量写入、内容回读和检索接口。资料服务不可用时不会写本地副本，独立日程、清单等工具仍可使用。
 
-如果用过旧版 SQLite 共享资料功能，先停止旧版写入。以下命令仅统计原 `family_notes` 表的条数。确认目标空间和数量后，加 `--apply` 会逐条迁入家庭 OpenViking，回读核验成功后清理对应的旧行。迁移中断可重试。命令不会扫描个人记忆，也不会重新生成日程和课表。
+**旧版麦克与个人助手共用身份时，先安排迁移，再重载。** 即使文件路径不同也要核对服务、账号和用户。新版会拦截身份冲突及服务实际用户与配置不符的访问。暂停相关入口的写入，使用 OpenViking 将已确认共享的 `resources/family-notes/` 迁入独立家庭用户，核对编号、正文和元数据，确认原目录已清理后更新麦克连接。个人记忆与来源混合的历史记忆不能整体搬入家庭空间。重新挂载微信和麦克，重载后核对各入口。下方命令仅适用于旧 SQLite 表。
+
+如果用过旧版 SQLite 共享资料功能，先停止旧版写入。以下命令仅统计原 `family_notes` 表的条数。确认目标空间和数量后，加 `--apply` 会逐条迁入家庭 OpenViking，回读核验成功后清理对应的旧行。每批核验完成后立即清理该批旧行。中断后使用同一数据库重试，已完成的批次不会重放，当前待核验的资料在重试完成前不能更正或撤回。命令不会扫描个人记忆，也不会重新生成日程和课表。
 
 ```bash
 PYTHONPATH=src .venv/bin/python -B -m home_agent.migrate_family_notes
@@ -90,6 +92,8 @@ PYTHONPATH=src .venv/bin/python -B -m home_agent.migrate_family_notes
 ### 2. 本机 `home-agent` 语音服务（管理后台 `http://127.0.0.1:8765`）— 不配问答大模型
 
 **[免唤醒自动收录](http://127.0.0.1:8765/#auto-capture)默认关闭。** 开启后，每批整理前会向麦克的本机 `/ready` 接口查询当前运行时和模型。整理器使用独立的 Codex 或 agy 进程，把这批转写、成员档案和已有物品位置交给对应模型处理，不占用麦克的客厅会话。切换麦克后从下一批生效，无需另外配置收录模型。若无法确认实时模型或暂不支持该运行时，就跳过本次调用，不会转用旧配置。关闭开关会清空待整理缓冲。
+
+自动收录的偏好等长期记忆沿用麦克的家庭 `ovConfig`。管理页实时读取家庭 OpenViking，撤回失败时保留重试入口。SQLite 只记录这类记忆的操作信息和 URI。旧版审计行的历史文本不再用于展示或答题，升级不会自动清理这些行。
 
 按 [design.md](design.md) 纠偏后的架构，本机 Python 语音服务**不再维护第二套问答大模型**，只做两类事：
 

@@ -3,7 +3,8 @@ import { expect, test } from '@playwright/test'
 test('共享资料按需加载，支持检索、分页和确认撤回', async ({ page }) => {
   const noteId = (n: number) => n.toString(16).padStart(32, '0')
   const notes = Array.from({ length: 21 }, (_, i) => ({
-    id: noteId(i + 1), title: '听写练习 ' + (i + 1), category: 'dictation', source: 'weixin',
+    id: noteId(i + 1), revision: (i + 1).toString(16).padStart(64, '0'),
+    title: '听写练习 ' + (i + 1), category: 'dictation', source: 'weixin',
     added_by: '小舟', note_date: '2026-12-28', content: '河流与海洋，注意三点水。',
   }))
   notes.push({ ...notes[0], id: noteId(22), title: '家庭出行', category: 'general', content: '自备雨具。' })
@@ -58,6 +59,47 @@ test('共享资料按需加载，支持检索、分页和确认撤回', async ({
   await panel.getByRole('button', { name: '搜索' }).click()
   await expect(panel.getByRole('article')).toHaveCount(1)
   await expect(panel).toContainText('听写练习 17')
+})
+
+test('撤回只针对确认框里的版本，冲突后须核对新内容', async ({ page }) => {
+  const note = {
+    id: 'a'.repeat(32), revision: 'b'.repeat(64), category: 'study', title: '听写练习',
+    added_by: '小舟', source: 'weixin', note_date: '2026-12-28', content: '苹果',
+  }
+  const attempts: (string | null)[] = []
+  let removed = false
+  await page.route('**/api/household/notes**', route => {
+    if (route.request().method() === 'DELETE') {
+      const revision = new URL(route.request().url()).searchParams.get('revision')
+      attempts.push(revision)
+      if (revision !== note.revision) {
+        return route.fulfill({ status: 409, json: { error: '资料已更正，请刷新后重新确认。' } })
+      }
+      removed = true
+      return route.fulfill({ json: { deleted: true } })
+    }
+    return route.fulfill({ json: { notes: removed ? [] : [note], has_more: false } })
+  })
+  await page.goto('/#memory')
+  await page.getByRole('tab', { name: '共享资料' }).click()
+  const panel = page.getByRole('region', { name: '共享资料' })
+  const remove = panel.getByRole('button', { name: '撤回 听写练习' })
+  const dialog = page.getByRole('dialog')
+  const confirm = dialog.getByRole('button', { name: '确认撤回' })
+  await remove.click()
+  await expect(dialog).toContainText('苹果')
+  note.content = '橘子'
+  note.revision = 'c'.repeat(64)
+  await confirm.click()
+  await expect(panel.getByRole('alert')).toContainText('请刷新后重新确认')
+  expect(attempts).toEqual(['b'.repeat(64)])
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(panel).toContainText('橘子')
+  await remove.click()
+  await expect(dialog).toContainText('橘子')
+  await confirm.click()
+  await expect(panel.getByRole('status')).toContainText('已撤回')
+  expect(attempts).toEqual(['b'.repeat(64), 'c'.repeat(64)])
 })
 
 test('家庭 OpenViking 暂不可用时提示错误，刷新可重试', async ({ page }) => {

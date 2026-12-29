@@ -16,7 +16,7 @@ import secrets
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from .cn_calendar import WEEKDAY_NAMES_ZH, classify_cn_day, parse_date_input, parse_weekday
 from .school_notice import (
@@ -38,7 +38,8 @@ VALID_COURSE_CATEGORIES = frozenset({"school", "extracurricular"})
 VALID_OVERRIDE_KINDS = frozenset({"note", "skip_all", "skip_school", "skip_extracurricular", "use_weekday"})
 AUTO_CAPTURE_SOURCE = "auto_capture"
 VALID_AUTO_CAPTURE_KINDS = frozenset({"list_item", "item_location", "schedule", "soft_memory"})
-VALID_AUTO_CAPTURE_STATUSES = frozenset({"applied", "pending", "reverted", "dismissed"})
+VALID_AUTO_CAPTURE_STATUSES = frozenset({"applied", "pending", "reverted", "dismissed", "unconfirmed"})
+VALID_SOFT_CATEGORIES = ("preferences", "entities", "events")
 _HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 _WEEKDAY_MAP = {
@@ -341,6 +342,11 @@ def is_in_quiet_hours(dt: datetime, start_hhmm: str = "22:00", end_hhmm: str = "
     if start_m < end_m:
         return start_m <= cur_m < end_m
     return cur_m >= start_m or cur_m < end_m
+
+
+class PreparedSchoolChanges(NamedTuple):
+    child_id: str
+    items: list[dict]
 
 
 class HouseholdStore:
@@ -1070,7 +1076,7 @@ class HouseholdStore:
     # ------------------------------------------------------------------
     # Only structured calendar changes belong here. Validate before sharing.
     # ------------------------------------------------------------------
-    def prepare_school_changes(self, changes: list[dict], member: str | None = None) -> tuple[str, list[dict]]:
+    def prepare_school_changes(self, changes: list[dict], member: str | None = None) -> PreparedSchoolChanges:
         children = [m for m in self.list_members() if m["role"] == "child"]
         if member is not None:
             if not isinstance(member, str) or not member.strip():
@@ -1078,7 +1084,7 @@ class HouseholdStore:
             children = [m for m in children if member.strip() in (m["id"], m["name"], *m["aliases"])]
         if len(children) != 1:
             raise ValueError("请先核对学校通知对应的孩子，使用已登记的唯一姓名或编号")
-        return children[0]["id"], expand_school_changes(changes)
+        return PreparedSchoolChanges(child_id=children[0]["id"], items=expand_school_changes(changes))
 
     def save_school_changes(self, child_id: str, items: list[dict], *, added_by: str) -> dict:
         with self._connect() as conn:
@@ -2843,19 +2849,26 @@ class HouseholdStore:
     # 8. Wake-free Auto-Capture Records & Plan-A Guardrails
     # ------------------------------------------------------------------
     def _row_to_auto_capture(self, row: sqlite3.Row) -> dict[str, Any]:
+        # Older versions copied memory text into the audit row. Ignore those
+        # fields on every read, including previously reverted records.
+        memory = row["kind"] == "soft_memory"
+        payload = json.loads(row["payload_json"] or "{}")
+        if memory:
+            category = payload.get("category") if isinstance(payload, dict) else None
+            payload = {"category": category} if category in VALID_SOFT_CATEGORIES else {}
         return {
             "id": row["id"],
             "batch_id": row["batch_id"],
             "kind": row["kind"],
             "status": row["status"],
-            "title": row["title"],
-            "summary": row["summary"],
-            "reason": row["reason"],
-            "speaker": row["speaker"],
+            "title": "家庭记忆" if memory else row["title"],
+            "summary": "" if memory else row["summary"],
+            "reason": "" if memory else row["reason"],
+            "speaker": "" if memory else row["speaker"],
             "target_table": row["target_table"],
             "target_id": row["target_id"],
-            "payload": json.loads(row["payload_json"] or "{}"),
-            "previous": json.loads(row["previous_json"] or "{}"),
+            "payload": payload,
+            "previous": {} if memory else json.loads(row["previous_json"] or "{}"),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -3217,43 +3230,25 @@ class HouseholdStore:
         *,
         record_id: str,
         category: str,
-        title: str,
-        summary: str,
-        details: str,
         ov_uri: str,
-        speaker: str = "家人",
-        reason: str = "",
+        confirmed: bool = True,
     ) -> dict[str, Any]:
+        """Record only the reference needed to display or revoke an OpenViking memory."""
+        if category not in VALID_SOFT_CATEGORIES or not ov_uri.startswith("viking://"):
+            raise ValueError("请核对自动收录记忆的类别和 OpenViking 地址")
         now = format_iso(local_now())
-        payload = {
-            "category": category,
-            "title": title.strip(),
-            "summary": summary.strip(),
-            "details": details.strip(),
-            "ov_uri": ov_uri,
-        }
         with self._connect() as conn:
-            conn.execute(
+            row = conn.execute(
                 """
                 INSERT INTO auto_capture_records(
-                    id, batch_id, kind, status, title, summary, reason, speaker,
-                    target_table, target_id, payload_json, previous_json, created_at, updated_at
-                ) VALUES (?, ?, 'soft_memory', 'applied', ?, ?, ?, ?, 'openviking', ?, ?, '{}', ?, ?)
+                    id, batch_id, kind, status, title, summary, speaker,
+                    target_table, target_id, payload_json, created_at, updated_at
+                ) VALUES (?, ?, 'soft_memory', ?, '', '', '', 'openviking', ?, ?, ?, ?)
+                RETURNING *
                 """,
-                (
-                    record_id,
-                    batch_id,
-                    title.strip() or "家庭软记忆",
-                    summary.strip() or title.strip(),
-                    reason.strip(),
-                    speaker.strip() or "家人",
-                    ov_uri,
-                    json.dumps(payload, ensure_ascii=False),
-                    now,
-                    now,
-                ),
-            )
-            row = conn.execute("SELECT * FROM auto_capture_records WHERE id = ?", (record_id,)).fetchone()
+                (record_id, batch_id, "applied" if confirmed else "unconfirmed", ov_uri,
+                 json.dumps({"category": category}), now, now),
+            ).fetchone()
         return self._row_to_auto_capture(row)
 
     def list_auto_capture_records(
@@ -3287,10 +3282,14 @@ class HouseholdStore:
             active_applied = conn.execute(
                 "SELECT COUNT(*) FROM auto_capture_records WHERE status = 'applied'"
             ).fetchone()[0]
+            unconfirmed = conn.execute(
+                "SELECT COUNT(*) FROM auto_capture_records WHERE status = 'unconfirmed'"
+            ).fetchone()[0]
         return {
             "pending_count": int(pending),
             "today_applied_count": int(today_applied),
             "active_applied_count": int(active_applied),
+            "unconfirmed_count": int(unconfirmed),
         }
 
     def approve_auto_capture_record(self, record_id: str) -> dict[str, Any] | None:
@@ -3396,10 +3395,11 @@ class HouseholdStore:
         return self._row_to_auto_capture(row)
 
     def _revert_record_in_tx(self, conn: sqlite3.Connection, row: sqlite3.Row, now: str) -> str | None:
-        """Revert one applied auto-capture record inside an open transaction. Returns OV URI if any."""
-        ov_uri: str | None = None
+        """Revert local state, or return the URI for deletion outside the transaction."""
         kind = row["kind"]
         target_id = row["target_id"]
+        if kind == "soft_memory":
+            return target_id
         if kind == "list_item" and target_id.isdigit():
             conn.execute("DELETE FROM list_items WHERE id = ?", (int(target_id),))
         elif kind == "schedule" and target_id.isdigit():
@@ -3427,16 +3427,27 @@ class HouseholdStore:
                     )
                 else:
                     conn.execute("DELETE FROM item_locations WHERE id = ?", (int(target_id),))
-        elif kind == "soft_memory" and target_id:
-            ov_uri = target_id
         conn.execute(
             "UPDATE auto_capture_records SET status='reverted', updated_at=? WHERE id=?",
             (now, row["id"]),
         )
-        return ov_uri
+        return None
+
+    def confirm_soft_memory_reverted(self, ov_uri: str) -> dict[str, Any] | None:
+        """Only count the first confirmation after OpenViking acknowledged deletion."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                UPDATE auto_capture_records SET status='reverted', updated_at=?
+                WHERE kind='soft_memory' AND status IN ('applied', 'unconfirmed') AND target_id=?
+                RETURNING *
+                """,
+                (format_iso(local_now()), ov_uri),
+            ).fetchone()
+        return self._row_to_auto_capture(row) if row is not None else None
 
     def revert_auto_capture_record(self, record_id: str) -> tuple[dict[str, Any] | None, str | None]:
-        """Revert an applied record. Returns (updated_record, ov_uri_to_delete)."""
+        """Return (record, ov_uri_to_delete). A memory stays applied until confirmed."""
         now = format_iso(local_now())
         ov_uri: str | None = None
         with self._connect() as conn:
@@ -3446,7 +3457,7 @@ class HouseholdStore:
                 if row is None:
                     conn.execute("COMMIT")
                     return None, None
-                if row["status"] == "applied":
+                if row["status"] in ("applied", "unconfirmed"):
                     ov_uri = self._revert_record_in_tx(conn, row, now)
                 elif row["status"] == "pending":
                     conn.execute(
@@ -3461,7 +3472,7 @@ class HouseholdStore:
         return self._row_to_auto_capture(updated), ov_uri
 
     def clear_auto_capture_records(self, *, scope: str = "today") -> dict[str, Any]:
-        """Revert active applied records and dismiss pending records within scope ('today' | 'all')."""
+        """Revert local records and return pending OV deletions separately from the count."""
         if scope not in ("today", "all"):
             raise ValueError("scope 必须为 today 或 all")
         now = format_iso(local_now())
@@ -3476,7 +3487,7 @@ class HouseholdStore:
                     rows = conn.execute(
                         """
                         SELECT * FROM auto_capture_records
-                        WHERE status IN ('applied', 'pending') AND created_at LIKE ?
+                        WHERE status IN ('applied', 'pending', 'unconfirmed') AND created_at LIKE ?
                         ORDER BY created_at DESC, rowid DESC
                         """,
                         (f"{today_prefix}%",),
@@ -3485,16 +3496,17 @@ class HouseholdStore:
                     rows = conn.execute(
                         """
                         SELECT * FROM auto_capture_records
-                        WHERE status IN ('applied', 'pending')
+                        WHERE status IN ('applied', 'pending', 'unconfirmed')
                         ORDER BY created_at DESC, rowid DESC
                         """
                     ).fetchall()
                 for row in rows:
-                    if row["status"] == "applied":
+                    if row["status"] in ("applied", "unconfirmed"):
                         uri = self._revert_record_in_tx(conn, row, now)
-                        if uri:
+                        if uri is not None:
                             ov_uris.append(uri)
-                        reverted += 1
+                        else:
+                            reverted += 1
                     elif row["status"] == "pending":
                         conn.execute(
                             "UPDATE auto_capture_records SET status='dismissed', updated_at=? WHERE id=?",

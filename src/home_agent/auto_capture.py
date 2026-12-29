@@ -8,7 +8,7 @@ Design goals:
   separate one-shot CLI process, never in the shared room conversation.
 - Plan-A safety guardrails:
   1. Soft memories are written to an isolated OpenViking subfolder
-     (`viking://user/default/memories/{category}/auto-capture/{id}.md`) so they
+     (`viking://user/{family_user}/memories/{category}/auto-capture/{id}.md`) so they
      are recallable by `homeagent` yet individually revertible.
   2. Shared list items and brand-new item locations are applied directly with
      `source='auto_capture'`.
@@ -33,16 +33,16 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
 from .auto_capture_codex import extract_codex
+from .family_openviking import FamilyOpenViking, Missing, family_directory
 from .home_store import (
     AUTO_CAPTURE_SOURCE,
+    VALID_SOFT_CATEGORIES,
     HouseholdStore,
     format_iso,
     local_now,
@@ -54,11 +54,6 @@ DEFAULT_MAX_INTERVAL_S = 300.0
 DEFAULT_MIN_UTTERANCES = 3
 DEFAULT_MAX_BATCH_UTTERANCES = 30
 DEFAULT_MAX_BUFFER_UTTERANCES = 60
-DEFAULT_OV_URL = "http://127.0.0.1:1933"
-DEFAULT_OV_API_KEY = "local"
-DEFAULT_OV_CONF = Path.home() / ".ov-superagent" / "data" / "homeagent" / "ov.conf"
-
-_VALID_SOFT_CATEGORIES = ("preferences", "entities", "events")
 _FILLER_RE = re.compile(
     r"^(?:嗯+|啊+|哦+|噢+|呃+|诶+|唉+|哎+|好|好的|好吧|行|行吧|对|对对|是的|嗯嗯|哈哈+|呵呵+|喂|喂喂|谢谢|没事|没关系|知道|知道了|算了|拜拜|再见)$"
 )
@@ -241,74 +236,58 @@ def is_meaningful_ambient_text(text: str) -> bool:
     return True
 
 
-class OpenVikingAutoMemoryClient:
-    """Loopback HTTP client for isolated auto-captured soft memories in OpenViking."""
+class _UnconfirmedMemory(RuntimeError):
+    """Keep a revocation handle when neither writing nor cleanup can be verified."""
 
-    def __init__(
-        self,
-        *,
-        base_url: str | None = None,
-        api_key: str | None = None,
-        ov_conf_path: Path = DEFAULT_OV_CONF,
-        timeout_s: float = 10.0,
-    ):
-        conf_url, conf_key = self._read_ov_conf(ov_conf_path)
-        self.base_url = (
-            base_url
-            or os.environ.get("HOME_AGENT_OV_URL")
-            or conf_url
-            or DEFAULT_OV_URL
-        ).rstrip("/")
-        self.api_key = (
-            api_key
-            if api_key is not None
-            else (os.environ.get("HOME_AGENT_OV_API_KEY") or conf_key or DEFAULT_OV_API_KEY)
-        )
-        self.timeout_s = timeout_s
-        # Always bypass system HTTP/SOCKS proxies for loopback OpenViking requests.
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    def __init__(self, uri: str):
+        super().__init__("家庭记忆收录未确认，请在管理页重试撤回。")
+        self.uri = uri
+
+
+class OpenVikingAutoMemoryClient:
+    """Use the same authenticated family space as shared notes, including on retries."""
+
+    def __init__(self, *, ovsa_dir: str | Path | None = None):
+        self.ovsa_dir = family_directory(ovsa_dir)
 
     @staticmethod
-    def _read_ov_conf(path: Path) -> tuple[str | None, str | None]:
-        try:
-            if not path.is_file():
-                return None, None
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                return None, None
-            url = str(data.get("url") or "").strip() or None
-            key = str(data.get("api_key") or "").strip() or None
-            return url, key
-        except (OSError, ValueError, TypeError):
-            return None, None
-
-    def _headers(self, *, json_body: bool = False) -> dict[str, str]:
-        headers = {"Accept": "application/json"}
-        if self.api_key:
-            headers["X-API-Key"] = self.api_key
-        if json_body:
-            headers["Content-Type"] = "application/json"
-        return headers
-
-    def _request(self, method: str, route: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        url = f"{self.base_url}{route}"
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers=self._headers(json_body=body is not None),
-            method=method,
+    def _in_scope(space: FamilyOpenViking, uri: str) -> bool:
+        return any(
+            re.fullmatch(re.escape(f"{space.user_root}/memories/{category}/auto-capture/") + r"ac_[0-9a-f]{12}\.md", uri)
+            for category in VALID_SOFT_CATEGORIES
         )
-        with self._opener.open(req, timeout=self.timeout_s) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return json.loads(raw) if raw.strip() else {"status": "ok"}
 
-    def ping(self) -> bool:
+    @staticmethod
+    def _read(space: FamilyOpenViking, uri: str) -> str | None:
         try:
-            res = self._request("GET", "/api/v1/system/status")
-            return res.get("status") == "ok" or bool(res.get("result"))
-        except Exception:
-            return False
+            # raw=false excludes OpenViking's generated MEMORY_FIELDS footer.
+            body = space.request("GET", "content/read", uri=uri, raw="false")["result"]
+        except Missing:
+            return None
+        if not isinstance(body, str):
+            raise RuntimeError("无法核对家庭记忆正文。")
+        return body.rstrip()
+
+    def read_memories(self, uris: list[str]) -> dict[str, dict[str, str]]:
+        space = FamilyOpenViking(self.ovsa_dir)
+        previews = {}
+        for uri in uris:
+            if not self._in_scope(space, uri):
+                continue
+            body = self._read(space, uri)
+            if body is None:
+                continue
+            title, _, rest = body.partition("\n")
+            preview = {"title": title.removeprefix("# ").strip(), "summary": "", "speaker": ""}
+            for line in rest.splitlines():
+                if line.startswith("## "):
+                    break
+                if line.startswith("- 摘要："):
+                    preview["summary"] = line.removeprefix("- 摘要：")
+                elif line.startswith("- 说话人："):
+                    preview["speaker"] = line.removeprefix("- 说话人：")
+            previews[uri] = preview
+        return previews
 
     def write_memory(
         self,
@@ -322,9 +301,10 @@ class OpenVikingAutoMemoryClient:
         about_member: str = "",
         observed_at: dt.datetime | None = None,
     ) -> str:
-        cat = category if category in _VALID_SOFT_CATEGORIES else "preferences"
-        safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", record_id) or f"ac_{secrets.token_hex(6)}"
-        uri = f"viking://user/default/memories/{cat}/auto-capture/{safe_id}.md"
+        space = FamilyOpenViking(self.ovsa_dir)
+        uri = f"{space.user_root}/memories/{category}/auto-capture/{record_id}.md"
+        if not self._in_scope(space, uri):
+            raise ValueError("自动收录记忆的类别或编号无效。")
         ts = format_iso(observed_at or local_now()) or ""
         lines = [
             f"# {title.strip() or '家庭自动收录记忆'}",
@@ -340,31 +320,32 @@ class OpenVikingAutoMemoryClient:
             lines.extend(["", "## 补充说明", "", details.strip()])
         content = "\n".join(lines).strip() + "\n"
 
-        for mode in ("replace", "create"):
+        try:
+            space.request("POST", "content/write", {
+                "uri": uri, "content": content, "mode": "replace", "wait": False,
+            })
+        except RuntimeError:
+            # A lost response can still mean a successful write. Never resend
+            # the text or choose a new URI. Verify the same resource below.
+            pass
+        try:
+            if self._read(space, uri) != content.rstrip():
+                raise RuntimeError("家庭记忆写入后未能核对正文。")
+        except RuntimeError:
+            # This batch allocated a fresh ID. Don't leave an unverified
+            # memory without a withdrawal handle if readback fails.
             try:
-                self._request(
-                    "POST",
-                    "/api/v1/content/write",
-                    {"uri": uri, "content": content, "mode": mode, "wait": False},
-                )
-                return uri
-            except urllib.error.HTTPError as exc:
-                if exc.code == 404 and mode == "replace":
-                    continue
-                raise
+                space.delete_and_confirm(uri)
+            except RuntimeError as exc:
+                raise _UnconfirmedMemory(uri) from exc
+            raise
         return uri
 
     def delete_memory(self, uri: str) -> bool:
-        if not uri or not uri.startswith("viking://"):
-            return False
-        quoted = urllib.parse.quote(uri, safe="")
-        try:
-            self._request("DELETE", f"/api/v1/fs?uri={quoted}&recursive=false")
-            return True
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return True
-            raise
+        space = FamilyOpenViking(self.ovsa_dir)
+        if not self._in_scope(space, uri):
+            raise RuntimeError("记忆地址与当前家庭自动收录目录不符，已停止撤回。")
+        return space.delete_and_confirm(uri)
 
 
 def _find_cli(runtime: str) -> str:
@@ -639,7 +620,7 @@ class AutoCaptureWorker:
         settings_path: Path = Path(".local/auto-capture.json"),
         *,
         extractor: Any = None,
-        router: Callable[[], dict[str, str]] = current_mike_router,
+        router: Callable[[], dict[str, str]] | None = None,
         ov_client: OpenVikingAutoMemoryClient | None = None,
         is_paused: Callable[[], bool] | None = None,
         on_change: Callable[[bool], None] | None = None,
@@ -651,8 +632,8 @@ class AutoCaptureWorker:
         self.settings_path = Path(settings_path)
         self._config = load_auto_capture_config(self.settings_path)
         self.extractor = extractor or AutoCaptureExtractor()
-        self._router = router
         self.ov_client = ov_client or OpenVikingAutoMemoryClient()
+        self._router = router or (lambda: current_mike_router(self.ov_client.ovsa_dir))
         self._is_paused = is_paused or (lambda: False)
         self._on_change = on_change
         self._clock = clock
@@ -709,6 +690,10 @@ class AutoCaptureWorker:
         self._thread = None
 
     def set_enabled(self, enabled: bool) -> dict[str, Any]:
+        self._set_enabled(enabled)
+        return self.snapshot()
+
+    def _set_enabled(self, enabled: bool) -> None:
         flag = bool(enabled)
         with self._lock:
             updated = self._config if self._config.enabled == flag else replace(self._config, enabled=flag)
@@ -721,7 +706,6 @@ class AutoCaptureWorker:
         if self._on_change is not None:
             self._on_change(flag)
         self._wake.set()
-        return self.snapshot()
 
     def _clear_buffer_locked(self) -> None:
         self._buffer.clear()
@@ -732,7 +716,7 @@ class AutoCaptureWorker:
         try:
             return bool(self.store.get_state().get("guest_mode", False))
         except Exception:
-            return False
+            return True  # No intake or memory previews when guest status is unknown.
 
     def observe_ambient(
         self,
@@ -888,7 +872,17 @@ class AutoCaptureWorker:
                     self._last_flush_summary = summary
                 return {"ok": True, "processed": len(batch), "applied": 0, "pending": 0, "message": summary}
 
-            for entry in extracted.get("list_items") or []:
+            cancelled = False
+
+            def active_entries(key: str):
+                nonlocal cancelled
+                for item in extracted.get(key) or []:
+                    if cancelled or not self._batch_active(batch_config):
+                        cancelled = True
+                        return
+                    yield item
+
+            for entry in active_entries("list_items"):
                 rec = self.store.apply_auto_capture_list_item(
                     batch_id,
                     str(entry.get("list_name") or "买菜清单"),
@@ -900,7 +894,7 @@ class AutoCaptureWorker:
                 if rec is not None:
                     applied_count += 1
 
-            for entry in extracted.get("item_locations") or []:
+            for entry in active_entries("item_locations"):
                 aliases = entry.get("aliases") if isinstance(entry.get("aliases"), list) else []
                 rec = self.store.apply_auto_capture_item_location(
                     batch_id,
@@ -917,7 +911,7 @@ class AutoCaptureWorker:
                     else:
                         applied_count += 1
 
-            for entry in extracted.get("schedules") or []:
+            for entry in active_entries("schedules"):
                 rec = self.store.apply_auto_capture_schedule(
                     batch_id,
                     str(entry.get("title") or ""),
@@ -933,17 +927,16 @@ class AutoCaptureWorker:
                 if rec is not None:
                     applied_count += 1
 
-            for entry in extracted.get("soft_memories") or []:
+            for entry in active_entries("soft_memories"):
                 title = str(entry.get("title") or "").strip()
                 summary_text = str(entry.get("summary") or "").strip()
                 if not title and not summary_text:
                     continue
                 category = str(entry.get("category") or "preferences").strip()
-                if category not in _VALID_SOFT_CATEGORIES:
+                if category not in VALID_SOFT_CATEGORIES:
                     category = "preferences"
                 details = str(entry.get("details") or "").strip()
                 about = str(entry.get("about_member") or "").strip()
-                reason = str(entry.get("reason") or "").strip()
                 rec_id = f"ac_{secrets.token_hex(6)}"
                 try:
                     ov_uri = self.ov_client.write_memory(
@@ -956,34 +949,45 @@ class AutoCaptureWorker:
                         about_member=about,
                         observed_at=now,
                     )
-                    self.store.record_auto_capture_soft_memory(
-                        batch_id,
-                        record_id=rec_id,
-                        category=category,
-                        title=title or summary_text[:24],
-                        summary=summary_text or title,
-                        details=details,
-                        ov_uri=ov_uri,
-                        speaker=about or "家人",
-                        reason=reason,
-                    )
+                    # A settings change can overtake a slow write. Keep a
+                    # revocation handle even if the compensating delete fails.
+                    cancelled = not self._batch_active(batch_config)
+                    try:
+                        self.store.record_auto_capture_soft_memory(
+                            batch_id, record_id=rec_id, category=category, ov_uri=ov_uri, confirmed=not cancelled,
+                        )
+                    except Exception:
+                        # A new memory without an audit reference could not be revoked in the UI.
+                        self.ov_client.delete_memory(ov_uri)
+                        raise
+                    if cancelled or not self._batch_active(batch_config):
+                        cancelled = True
+                        self._revert_memory(ov_uri)
+                        break
                     applied_count += 1
-                    with self._lock:
-                        self._ov_ok = True
+                except _UnconfirmedMemory as exc:
+                    self.store.record_auto_capture_soft_memory(
+                        batch_id, record_id=rec_id, category=category, ov_uri=exc.uri, confirmed=False,
+                    )
+                    ov_failures += 1
                 except Exception:
                     ov_failures += 1
-                    with self._lock:
-                        self._ov_ok = False
+
+            if extracted.get("soft_memories"):
+                with self._lock:
+                    self._ov_ok = not ov_failures
 
             parts = [f"整理 {len(batch)} 句"]
             if applied_count:
                 parts.append(f"新增 {applied_count} 条")
             if pending_count:
                 parts.append(f"待确认 {pending_count} 条")
-            if not applied_count and not pending_count:
+            if cancelled:
+                parts.append("收录状态已变更，已停止本批整理")
+            elif not applied_count and not pending_count and not ov_failures:
                 parts.append("无须收录的闲聊已忽略")
             if ov_failures:
-                parts.append(f"{ov_failures} 条软记忆写入 OpenViking 失败")
+                parts.append(f"{ov_failures} 条家庭记忆收录未确认")
             summary = "，".join(parts)
 
             with self._lock:
@@ -991,10 +995,10 @@ class AutoCaptureWorker:
                 self._utterances_processed += len(batch)
                 self._last_flush_at = format_iso(self._now())
                 self._last_flush_summary = summary
-                self._last_error = "部分软记忆写入 OpenViking 失败，请检查本机 OpenViking 服务。" if ov_failures else ""
+                self._last_error = "家庭记忆收录未确认，请核对家庭 OpenViking 和操作记录。" if ov_failures else ""
                 self._consecutive_failures = 0
             return {
-                "ok": True,
+                "ok": not ov_failures,
                 "processed": len(batch),
                 "applied": applied_count,
                 "pending": pending_count,
@@ -1054,37 +1058,42 @@ class AutoCaptureWorker:
         self._invalidate_summary_cache()
         return res
 
+    def _revert_memory(self, uri: str) -> dict[str, Any] | None:
+        try:
+            if not self.ov_client.delete_memory(uri):
+                raise RuntimeError("删除后仍能读到记录。")
+            record = self.store.confirm_soft_memory_reverted(uri)
+        except Exception as exc:
+            with self._lock:
+                self._ov_ok = False
+            raise RuntimeError("家庭 OpenViking 撤回未确认，请核对连接后重试。") from exc
+        with self._lock:
+            self._ov_ok = True
+        return record
+
     def revert_record(self, record_id: str) -> dict[str, Any] | None:
         rec, ov_uri = self.store.revert_auto_capture_record(record_id)
+        if rec and ov_uri is not None:
+            # A concurrent bulk removal may have already confirmed this URI.
+            rec = self._revert_memory(ov_uri) or {**rec, "status": "reverted"}
         self._invalidate_summary_cache()
-        if rec is None:
-            return None
-        ov_deleted = True
-        if ov_uri:
-            try:
-                ov_deleted = self.ov_client.delete_memory(ov_uri)
-                with self._lock:
-                    self._ov_ok = True
-            except Exception:
-                ov_deleted = False
-                with self._lock:
-                    self._ov_ok = False
-        return {**rec, "ov_deleted": ov_deleted}
+        return {**rec, "ov_deleted": True} if rec else None
 
     def clear_records(self, *, scope: str = "today", disable: bool = False) -> dict[str, Any]:
         if disable:
-            self.set_enabled(False)
+            self._set_enabled(False)
         result = self.store.clear_auto_capture_records(scope=scope)
-        self._invalidate_summary_cache()
         ov_failed = 0
-        for uri in result.get("ov_uris") or []:
+        for uri in result["ov_uris"]:
             try:
-                self.ov_client.delete_memory(uri)
-            except Exception:
+                if self._revert_memory(uri) is not None:
+                    result["reverted"] += 1
+            except RuntimeError:
                 ov_failed += 1
-        with self._lock:
-            if result.get("ov_uris"):
-                self._ov_ok = ov_failed == 0
+        if ov_failed:
+            with self._lock:
+                self._ov_ok = False
+        self._invalidate_summary_cache()
         return {
             "scope": result["scope"],
             "reverted": result["reverted"],
@@ -1113,8 +1122,24 @@ class AutoCaptureWorker:
             self._summary_cache = dict(counts)
             self._summary_cache_at = self._clock()
         records = self.store.list_auto_capture_records(limit=limit)
-        guest_mode = self._guest_mode_active()
         target = self._capture_target()
+        guest_mode = self._guest_mode_active()
+        memories = [r for r in records if r["kind"] == "soft_memory" and r["status"] == "applied"]
+        if memories and not guest_mode:
+            try:
+                previews = self.ov_client.read_memories([r["target_id"] for r in memories])
+            except RuntimeError:
+                previews = {}
+            guest_mode = self._guest_mode_active()
+            if not guest_mode:
+                for record in memories:
+                    preview = previews.get(record["target_id"])
+                    if preview is None:
+                        record["summary"] = "暂时无法从家庭 OpenViking 读取，请核对连接和记录。"
+                    else:
+                        record.update(preview)
+            with self._lock:
+                self._ov_ok = len(previews) == len(memories)
         with self._lock:
             cfg = self._config
             return {
@@ -1133,5 +1158,6 @@ class AutoCaptureWorker:
                 "pendingCount": counts["pending_count"],
                 "todayAppliedCount": counts["today_applied_count"],
                 "activeAppliedCount": counts["active_applied_count"],
+                "unconfirmedCount": counts["unconfirmed_count"],
                 "records": records,
             }

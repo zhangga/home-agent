@@ -4,12 +4,15 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import Mock
+from threading import Event
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 from family_ov_fixture import FamilyOV
 from home_agent.admin_web import create_app
+from home_agent.family_notes import FamilyNotes, NoteConflict
 from home_agent.home_mcp import HomeMcpService
 from home_agent.home_store import HouseholdStore
 
@@ -26,7 +29,7 @@ class SchoolNoticeTest(unittest.TestCase):
         ] + [{"weekday": 3, "category": "extracurricular", "name": "钢琴"}])
         self.ov = FamilyOV(self, self.root)
         self.wx = HomeMcpService(self.store, actor="alice", source="weixin", family_notes=self.ov.notes)
-        self.mike = HomeMcpService(HouseholdStore(self.db), source="voice", family_notes=self.ov.notes)
+        self.mike = HomeMcpService(HouseholdStore(self.db), source="voice", family_notes=FamilyNotes(self.root))
         self.holiday = {"kind": "break", "date": "2027-01-25", "title": "寒假", "until_notice": True}
         self.pickup = {"kind": "dismissal", "date": "2027-01-06", "time": "15:10", "title": "提前放学"}
         self.note = {"category": "general", "title": "学校通知", "content": "本学期放学、考试及假期安排"}
@@ -60,6 +63,57 @@ class SchoolNoticeTest(unittest.TestCase):
         for day in ("2027-01-21", "2027-01-22", "2027-01-25", "2027-03-12"):
             self.assertNotIn("实验材料", self.store.resolve_bedtime_summary(day)["weixin_text"])
         self.assertIn("钢琴", self.store.resolve_daily_courses("2027-01-27")["announcement_text"])
+
+    def test_later_correction_cannot_overtake_a_pending_calendar_write(self):
+        # Pause WeChat's first calendar write after OV has published the notice.
+        # A second worker can then see it and submit a fresh correction.
+        pending, corrected = Event(), Event()
+        connect = sqlite3.connect
+
+        def pause_first_write(statement):
+            if statement.startswith("BEGIN IMMEDIATE") and not pending.is_set():
+                pending.set()
+                corrected.wait(timeout=0.5)
+
+        def delayed_connection(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+            conn.set_trace_callback(pause_first_write)
+            return conn
+
+        with patch("sqlite3.connect", delayed_connection), ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(self.save, self.pickup, notes=[dict(self.note, content="15:10 放学")])
+            try:
+                self.assertTrue(pending.wait(timeout=5))
+                notice, = self.ov.notes.find()
+                correction = dict(self.note, id=notice["id"], revision=notice["revision"], content="16:00 放学")
+                self.mike.call_tool("save_family_notes", {
+                    "notes": [correction],
+                    "school_changes": [dict(self.pickup, time="16:00")], "shareable": True,
+                })
+            finally:
+                corrected.set()
+            first.result()
+
+        current, = self.ov.notes.find()
+        event, = self.store.schedules_for_date(self.pickup["date"])
+        override, = self.store.list_course_day_overrides()
+        self.assertEqual(current["content"], "16:00 放学")
+        self.assertEqual(event["time"], "16:00")
+        self.assertIn("16:00", override["extra_note"])
+
+    def test_stale_correction_cannot_change_the_calendar(self):
+        self.save(self.pickup, notes=[dict(self.note, content="15:10 放学")])
+        original, = self.ov.notes.find()
+        base = dict(self.note, id=original["id"], revision=original["revision"])
+        self.save(dict(self.pickup, time="16:00"), notes=[dict(base, content="16:00 放学")])
+        with self.assertRaises(NoteConflict):
+            self.mike.call_tool("save_family_notes", {
+                "notes": [dict(base, content="14:30 放学")],
+                "school_changes": [dict(self.pickup, time="14:30")], "shareable": True,
+            })
+        self.assertEqual(self.ov.notes.get(original["id"])["content"], "16:00 放学")
+        self.assertEqual(self.store.schedules_for_date(self.pickup["date"])[0]["time"], "16:00")
+        self.assertIn("16:00", self.store.resolve_daily_courses(self.pickup["date"])["announcement_text"])
 
     def test_range_special_dismissal_and_exams_when_regular_classes_continue(self):
         changes = [
@@ -156,7 +210,7 @@ class SchoolNoticeTest(unittest.TestCase):
         self.assertEqual(self.save(self.pickup, self.holiday)["ids"], [note["id"]])
         self.assertEqual(len(self.store.list_schedules()), 2)
         self.assertEqual(len(self.ov.files), 1)
-        self.ov.notes.delete(note["id"])
+        self.ov.notes.delete(note["id"], revision=note["revision"])
         self.assertEqual(len(self.store.list_schedules()), 2)
 
     def test_guest_cannot_retrieve_or_change_school_material_through_other_tools(self):
@@ -211,7 +265,8 @@ class SchoolNoticeTest(unittest.TestCase):
         db = HouseholdStore(self.root / "initial.db")
         db.save_courses([dict(name="科学", weekday=2)])
         db.upsert_member("kid", "小雨", role="child")
-        db.save_school_changes(*db.prepare_school_changes([self.holiday]), added_by="家长")
+        changes = db.prepare_school_changes([self.holiday])
+        db.save_school_changes(child_id=changes.child_id, items=changes.items, added_by="家长")
         self.assertIn("科学", db.resolve_morning_briefing("2027-01-19")["spoken_text"])
         self.assertNotIn("科学", db.resolve_morning_briefing("2027-01-26")["spoken_text"])
 

@@ -6,6 +6,8 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from family_ov_fixture import FamilyOV
+from home_agent.family_notes import FamilyNotes
 from home_agent.migrate_family_notes import main
 
 
@@ -83,3 +85,39 @@ class MigrateFamilyNotesTest(unittest.TestCase):
         self.command("--apply", status=1)
         self.assertIn("2 条", self.command())
         self.ov.save.assert_called_once()
+
+    def test_retry_after_an_interruption_never_republishes_a_withdrawn_record(self):
+        with self.db:
+            self.db.execute("INSERT INTO family_notes SELECT 2,category,title,'另一道题',note_date,added_by,"
+                            "'zzz',created_at FROM family_notes")
+        ov = FamilyOV(self, self.root)
+        self.family.side_effect = lambda **kw: FamilyNotes(**kw)
+        # Stop after the second batch reaches OV, but before its readback.
+        def interrupt(method, path, **kwargs):
+            if len(ov.files) == 2:
+                ov.fail = "content/read"
+            ov._request(method, path, **kwargs)
+
+        ov.http.return_value.request.side_effect = interrupt
+        self.command("--apply", status=1)
+        ov.http.return_value.request.side_effect = ov._request
+        ov.fail = None
+        first, = ov.notes.find(query="原题内容")
+        self.assertTrue(ov.notes.delete(first["id"], revision=first["revision"]))
+        pending, = ov.notes.find(query="另一道题")
+        with self.assertRaisesRegex(RuntimeError, "迁移"):
+            ov.notes.delete(pending["id"], revision=pending["revision"])
+        self.command("--apply")
+        self.assertEqual([n["content"] for n in ov.notes.find()], ["另一道题"])
+        self.assertIn("0 条", self.command())
+        self.assertTrue(ov.notes.delete(pending["id"], revision=pending["revision"]))
+
+    def test_retry_after_last_legacy_commit_releases_interrupted_batch(self):
+        ov = FamilyOV(self, self.root)
+        self.family.side_effect = lambda **kw: FamilyNotes(**kw)
+        with patch.object(Path, "unlink", side_effect=OSError("interrupted cleanup")):
+            self.command("--apply", status=1)
+        self.assertIn("0 条", self.command())
+        self.command("--apply")
+        note, = ov.notes.find()
+        self.assertTrue(ov.notes.delete(note["id"], revision=note["revision"]))

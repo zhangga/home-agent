@@ -63,6 +63,7 @@ export type SharedListItem = {
 
 export type FamilyNote = {
   id: string
+  revision: string
   category: 'general' | 'study' | 'dictation'
   title: string
   content: string
@@ -265,7 +266,7 @@ export type AutoCaptureRecord = {
   id: string
   batch_id: string
   kind: 'list_item' | 'item_location' | 'schedule' | 'soft_memory'
-  status: 'applied' | 'pending' | 'reverted' | 'dismissed'
+  status: 'applied' | 'pending' | 'unconfirmed' | 'reverted' | 'dismissed'
   title: string
   summary: string
   reason: string
@@ -300,6 +301,7 @@ export type AutoCaptureSnapshot = {
   pendingCount: number
   todayAppliedCount: number
   activeAppliedCount: number
+  unconfirmedCount?: number
   records: AutoCaptureRecord[]
 }
 
@@ -350,7 +352,8 @@ export const householdApi = {
     if (query) params.set('query', query)
     return call<{ notes: FamilyNote[]; has_more: boolean }>(`/api/household/notes?${params}`)
   },
-  deleteNote: (id: string) => call<{ deleted: boolean }>(`/api/household/notes/${id}`, 'DELETE'),
+  deleteNote: ({ id, revision }: Pick<FamilyNote, 'id' | 'revision'>) =>
+    call<{ deleted: boolean }>(`/api/household/notes/${encodeURIComponent(id)}?revision=${encodeURIComponent(revision)}`, 'DELETE'),
   setGuestMode: (enabled: boolean) => call<HouseholdState>('/api/household/guest-mode', 'POST', { enabled }),
   upsertMember: (payload: {
     id: string

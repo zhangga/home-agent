@@ -2,95 +2,42 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
+import tempfile
+import threading
+from contextlib import contextmanager
 from datetime import date
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from itertools import islice
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
 
-from .home_delivery import DEFAULT_OVSA_DIR
+from .family_openviking import Conflict, FamilyOpenViking, Missing, family_directory
 from .home_store import local_now
-from .ovsa_status import read_ovsa_agents
 
 CATEGORIES = ("general", "study", "dictation")
 NOTE_ID = r"[0-9a-f]{32}"
+REVISION = r"[0-9a-f]{64}"
 _FIELDS = ("category", "title", "content", "note_date")
-_UNAVAILABLE = "无法访问家庭 OpenViking，请核对麦克的连接配置和服务状态。"
 _INVALID = "家庭 OpenViking 返回的资料格式异常，请核对原记录。"
+_PENDING = ".family-notes-migration.{}.pending"
 
 
-class _Missing(RuntimeError):
-    pass
+class NoteConflict(RuntimeError):
+    """A newer version exists than the one confirmed by the client."""
 
 
-class _Conflict(RuntimeError):
-    pass
-
-
-class _FamilySpace:
-    """Resolve only Mike's connection, never the calling agent's OV credentials."""
-
+class _FamilySpace(FamilyOpenViking):
     def __init__(self, ovsa_dir: Path):
-        try:
-            agent = read_ovsa_agents(ovsa_dir).get("homeagent", {})
-            path = Path(agent.get("ovConfig", "data/homeagent/ov.conf")).expanduser()
-            if not path.is_absolute():
-                path = ovsa_dir / path
-            config = json.loads(path.read_text(encoding="utf-8"))
-            url = urlsplit(config["url"])
-            if (url.scheme not in ("http", "https") or not url.hostname or url.username
-                    or url.password or url.query or url.fragment):
-                raise ValueError
-            if url.scheme == "http" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
-                raise ValueError
-            self.host, self.port = url.hostname, url.port
-            self.connection = HTTPSConnection if url.scheme == "https" else HTTPConnection
-            self.prefix = url.path.rstrip("/") + "/api/v1/"
-            self.headers = {"Accept": "application/json", "Content-Type": "application/json"}
-            for key, header in (("api_key", "X-API-Key"), ("account", "X-OpenViking-Account"),
-                                ("user", "X-OpenViking-User"), ("agent", "X-OpenViking-Agent")):
-                if config.get(key):
-                    self.headers[header] = config[key].strip()
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            raise RuntimeError(_UNAVAILABLE) from None
-        status = self.request("GET", "system/status")["result"]
-        user = status.get("user") if isinstance(status, dict) else None
-        if (not isinstance(user, str) or not re.fullmatch(r"[a-zA-Z0-9_@.-]+", user)
-                or user in (".", "..") or status.get("initialized") is False):
-            raise RuntimeError(_UNAVAILABLE)
-        self.root = f"viking://user/{user}/resources/family-notes"
-
-    def request(self, method: str, route: str, body: dict | None = None, **params) -> dict:
-        # Direct connections prevent ambient proxy config or redirects forwarding a family key.
-        conn = self.connection(self.host, self.port, timeout=10)
-        try:
-            path = self.prefix + route + ("?" + urlencode(params) if params else "")
-            data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
-            conn.request(method, path, body=data, headers=self.headers)
-            response = conn.getresponse()
-            payload = json.loads(response.read())
-            if not isinstance(payload, dict):
-                raise RuntimeError(_UNAVAILABLE)
-            if response.status == 404 and (payload.get("error") or {}).get("code") == "NOT_FOUND":
-                raise _Missing("未找到该家庭资料。")
-            if response.status == 409:
-                raise _Conflict("家庭资料同时发生了变化，请重新查询后再试。")
-            if response.status != 200 or payload.get("status") != "ok" or payload.get("result") is None:
-                raise RuntimeError(_UNAVAILABLE)
-            return payload
-        except (HTTPException, OSError, ValueError, TypeError, AttributeError):
-            raise RuntimeError(_UNAVAILABLE) from None
-        finally:
-            conn.close()
+        super().__init__(ovsa_dir)
+        self.root = f"{self.user_root}/resources/family-notes"
 
     def read(self, note_id: str) -> str | None:
         try:
             raw = self.request("GET", "content/read", uri=self.uri(note_id), raw="true")["result"]
-        except _Missing:
+        except Missing:
             return None
         if not isinstance(raw, str):
             raise RuntimeError(_INVALID)
@@ -98,6 +45,15 @@ class _FamilySpace:
 
     def uri(self, note_id: str) -> str:
         return f"{self.root}/{_check_id(note_id)}.md"
+
+    def grep(self, pattern: str) -> list[str]:
+        matches = self.request("POST", "search/grep", {
+            "uri": self.root, "pattern": pattern, "strict": True, "files_with_matches": True,
+            "case_insensitive": True, "node_limit": None,
+        })["result"]
+        if not isinstance(matches, dict) or not isinstance(matches.get("files"), list):
+            raise RuntimeError(_INVALID)
+        return matches["files"]
 
     def candidates(self, query: str, count: int, *, semantic: bool):
         if semantic:
@@ -111,11 +67,7 @@ class _FamilySpace:
         if query:
             # Exact text is available immediately, even while OV is embedding a new note.
             terms = "|".join(re.escape(t) for t in query.split())
-            matches = self.request("POST", "search/grep", {
-                "uri": self.root, "pattern": terms, "strict": True, "files_with_matches": True,
-                "case_insensitive": True, "node_limit": None,
-            })["result"]
-            yield from matches["files"]
+            yield from self.grep(terms)
             return
 
         offset = 0
@@ -136,6 +88,29 @@ def _check_id(value: str) -> str:
     return value
 
 
+def _check_revision(value: str):
+    if not isinstance(value, str) or not re.fullmatch(REVISION, value):
+        raise ValueError("请先查询并带回原记录的版本 revision。")
+
+
+def _revision(raw: str) -> str:
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def migration_lock_path(ovsa_dir: Path | None, database: str) -> Path:
+    return family_directory(ovsa_dir) / _PENDING.format(hashlib.sha256(database.encode()).hexdigest())
+
+
+def note_fields(record) -> dict:
+    """The exact fields that identify equivalent material, including legacy rows."""
+    return {key: record[key] for key in _FIELDS}
+
+
+def _content_id(record) -> str:
+    key = json.dumps(list(note_fields(record).values()), ensure_ascii=False)
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
 def _date(value: str) -> str:
     try:
         if isinstance(value, str) and date.fromisoformat(value).isoformat() == value:
@@ -146,8 +121,8 @@ def _date(value: str) -> str:
 
 
 def _validate(note: dict) -> dict:
-    if not isinstance(note, dict) or note.keys() - {*_FIELDS, "id"}:
-        raise ValueError("家庭资料仅支持类别、标题、正文、原日期及更正编号。")
+    if not isinstance(note, dict) or note.keys() - {*_FIELDS, "id", "revision"}:
+        raise ValueError("家庭资料仅支持类别、标题、正文、原日期及更正编号和版本。")
     if note.get("category") not in CATEGORIES:
         raise ValueError("资料类别应为 general、study 或 dictation。")
     clean = dict(note)
@@ -158,6 +133,9 @@ def _validate(note: dict) -> dict:
         clean[key] = value.strip()
     if "id" in note:
         _check_id(note["id"])
+        _check_revision(note.get("revision"))
+    elif "revision" in note:
+        raise ValueError("更正资料时请同时提供原编号 id 和版本 revision。")
     if "note_date" in note:
         _date(note["note_date"])
     return clean
@@ -174,7 +152,7 @@ def _decode(note_id: str, raw: str) -> dict:
         if not header.startswith("<!-- home-agent ") or not header.endswith(" -->"):
             raise ValueError
         meta = json.loads(header[len("<!-- home-agent "):-4])
-        note = _validate(dict(id=note_id, category=meta["category"], note_date=meta["note_date"],
+        note = _validate(dict(id=note_id, revision=_revision(raw), category=meta["category"], note_date=meta["note_date"],
                               title=meta["title"], content=content))
         for key in ("source", "added_by", "created_at"):
             if not isinstance(meta[key], str):
@@ -187,13 +165,69 @@ def _decode(note_id: str, raw: str) -> dict:
 
 class FamilyNotes:
     def __init__(self, ovsa_dir: str | Path | None = None):
-        self.ovsa_dir = Path(ovsa_dir or os.getenv("HOME_AGENT_OVSA_DIR") or DEFAULT_OVSA_DIR).expanduser()
+        self.ovsa_dir = family_directory(ovsa_dir)
+        self._owner = threading.local()
+
+    @contextmanager
+    def mutation(self):
+        """Serialize local MCP, admin and migration writes. No memory is kept in the lock."""
+        if getattr(self._owner, "pid", None) == os.getpid():
+            yield
+            return
+        try:
+            fd = os.open(self.ovsa_dir / ".family-notes.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        except OSError:
+            raise RuntimeError("无法锁定家庭 OpenViking 资料，请检查实例目录。") from None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._owner.pid = os.getpid()
+            yield
+        finally:
+            self._owner.pid = None
+            os.close(fd)
+
+    @contextmanager
+    def migration_batch(self, source: str, records: list[dict]):
+        """Protect only an unconfirmed legacy batch, even if the process dies.
+
+        The temporary interlock contains operation IDs only. It is never used
+        for lookup, deduplication or answering a query. On failure keep it
+        until the migration retries and commits the legacy cleanup.
+        """
+        with self.mutation():
+            pending = migration_lock_path(self.ovsa_dir, source)
+            if records:
+                with tempfile.NamedTemporaryFile(dir=self.ovsa_dir, delete=False) as tmp:
+                    tmp.write("".join(_content_id(n) + "\n" for n in records).encode("ascii"))
+                Path(tmp.name).replace(pending)
+            yield
+            pending.unlink(missing_ok=True)
+
+    def _check_migration(self, record: dict) -> None:
+        for pending in self.ovsa_dir.glob(_PENDING.format("*")):
+            if _content_id(record) in pending.read_text(encoding="ascii").splitlines():
+                raise RuntimeError("该资料的迁移尚未核验完成，请先重试迁移，再更正或撤回。")
 
     def save(self, notes: list[dict], *, added_by: str, source: str) -> list[str]:
+        with self.mutation():
+            return self._save(notes, added_by=added_by, source=source)
+
+    def _current_ids(self, space, notes):
+        # An edit keeps its original URI. Find current content directly in OV,
+        # including legacy files, without waiting for a semantic reindex.
+        titles = {json.dumps(n["title"], ensure_ascii=False) for n in notes}
+        try:
+            candidates = space.grep("|".join(re.escape(title) for title in titles))
+        except Missing:
+            return {}  # First write to this collection.
+        return {_content_id(n): n["id"] for n in self._read_matches(space, candidates, None, None, "")}
+
+    def _save(self, notes: list[dict], *, added_by: str, source: str) -> list[str]:
         if not isinstance(notes, list) or not 1 <= len(notes) <= 50:
             raise ValueError("每次请提供 1–50 条家庭资料。")
         validated = [_validate(n) for n in notes]
         space = _FamilySpace(self.ovsa_dir)
+        current = self._current_ids(space, validated)
         now = local_now()
         operations = {}
         saved = {}
@@ -201,32 +235,38 @@ class FamilyNotes:
             note_id = note.get("id")
             if note_id is None:
                 note.setdefault("note_date", now.date().isoformat())
-                key = json.dumps([note[k] for k in _FIELDS], ensure_ascii=False)
-                note_id = hashlib.sha256(key.encode()).hexdigest()[:32]
+                key = _content_id(note)
+                note_id = current.get(key, key)
             raw = space.read(note_id)
             old = _decode(note_id, raw) if raw is not None else None
             if "id" in note and not old:
                 raise ValueError("更正的资料已不存在，请先查证。")
+            if "id" in note and note["revision"] != old["revision"]:
+                raise NoteConflict("家庭资料已变化，请重新查询后再更正。")
             if old:
                 note.setdefault("note_date", old["note_date"])
-            values = {k: note[k] for k in _FIELDS}
+            values = note_fields(note)
+            if current.setdefault(_content_id(values), note_id) != note_id:
+                raise ValueError("已存在相同内容的家庭资料，请先核对两条资料的编号。")
             if note_id in saved:
                 if saved[note_id] != values:
                     raise ValueError("同一份资料有多处冲突的更正。")
                 continue
             saved[note_id] = values
-            if old and all(old[k] == v for k, v in values.items()):
+            if old and note_fields(old) == values:
                 continue
             if old and "id" not in note:
                 raise ValueError("该资料已有更正，请按编号核对，不能用旧内容覆盖。")
-            record = dict(values, added_by=added_by, source=source, created_at=now.isoformat(timespec="seconds"))
-            guard = {"expected_sha256": hashlib.sha256(raw.encode()).hexdigest()} if old else {"if_absent": True}
+            if old:
+                self._check_migration(old)
+            record = dict(values, added_by=added_by, source=source, created_at=now.isoformat(timespec="microseconds"))
+            guard = {"expected_sha256": note["revision"]} if old else {"if_absent": True}
             operations[note_id] = dict(uri=space.uri(note_id), mode="upsert", content=_encode(record), **guard)
 
         if operations:
             try:
                 space.request("POST", "fs/mkdir", {"uri": space.root})
-            except _Conflict:
+            except Conflict:
                 pass  # Already created by another call or instance.
             try:
                 space.request("POST", "content/batch-write", {
@@ -236,6 +276,8 @@ class FamilyNotes:
                 for note_id, op in operations.items():
                     if space.read(note_id) != op["content"]:
                         raise RuntimeError(_INVALID)
+            except Conflict as exc:
+                raise NoteConflict("家庭资料已变化，请重新查询后再更正。") from exc
             except RuntimeError as exc:
                 raise RuntimeError("家庭 OpenViking 写入未完全确认，请查询后重试。") from exc
         return list(saved)
@@ -266,7 +308,7 @@ class FamilyNotes:
                 matches = list(islice(results, offset + limit))
                 if matches:
                     return matches[offset:]
-        except _Missing:
+        except Missing:
             return []  # No collection yet.
         except (KeyError, AttributeError, TypeError):
             raise RuntimeError(_INVALID) from None
@@ -297,13 +339,15 @@ class FamilyNotes:
             if not terms or any(t in body for t in terms):
                 yield note
 
-    def delete(self, note_id: str) -> bool:
+    def delete(self, note_id: str, *, revision: str) -> bool:
         _check_id(note_id)
-        space = _FamilySpace(self.ovsa_dir)
-        try:
-            result = space.request("DELETE", "fs", uri=space.uri(note_id), recursive="false", wait="true")["result"]
-        except _Missing:
-            return False
-        if not isinstance(result, dict) or result.get("uri") != space.uri(note_id):
-            raise RuntimeError(_INVALID)
-        return result.get("estimated_deleted_count") != 0
+        _check_revision(revision)
+        with self.mutation():
+            space = _FamilySpace(self.ovsa_dir)
+            raw = space.read(note_id)
+            if raw is None:
+                return False
+            if revision != _revision(raw):
+                raise NoteConflict("家庭资料已变化，请重新查询后再撤回。")
+            self._check_migration(_decode(note_id, raw))
+            return space.delete_and_confirm(space.uri(note_id))

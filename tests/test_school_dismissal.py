@@ -19,8 +19,8 @@ class SchoolDismissalTest(unittest.TestCase):
         self.early = dict(kind="dismissal", date="2027-01-06", time="15:00", title="提前放学")
 
     def save(self, *changes, member="a"):
-        plan = self.store.prepare_school_changes(list(changes), member)
-        school = self.store.save_school_changes(*plan, added_by="家长")
+        prepared = self.store.prepare_school_changes(list(changes), member)
+        school = self.store.save_school_changes(child_id=prepared.child_id, items=prepared.items, added_by="家长")
         return school["schedule_ids"]
 
     def check_pickup(self, day, time, member="a"):

@@ -1,4 +1,4 @@
-"""Minimal OV HTTP double shared by school and note tests. No live connection."""
+"""Minimal OV HTTP double for household tools. No live connection."""
 
 import hashlib
 import json
@@ -10,7 +10,9 @@ from home_agent.family_notes import FamilyNotes
 
 
 class FamilyOV:
+    user = "family.test"
     root = "viking://user/family.test/resources/family-notes"
+    memory_root = "viking://user/family.test/memories/"
 
     def __init__(self, test, folder):
         self.test = test
@@ -26,7 +28,7 @@ class FamilyOV:
             {"id": "homeagent", "ovConfig": str(conf)}, {"id": "alice", "ovConfig": "private.json"},
         ]}))
         self.notes = FamilyNotes(folder)
-        self.http = test.enterContext(patch("home_agent.family_notes.HTTPConnection"))
+        self.http = test.enterContext(patch("home_agent.family_openviking.HTTPConnection"))
         self.http.return_value.request.side_effect = self._request
 
     def _request(self, method, path, body=None, headers=None):
@@ -40,7 +42,11 @@ class FamilyOV:
         args = json.loads(body) if body else dict(parse_qsl(req.query))
         self.requests.append((method, route, args))
         uri = args.get("uri") or args.get("root_uri") or args.get("target_uri")
-        if uri and uri != self.root:
+        memory = uri and uri.startswith(self.memory_root)
+        if memory:
+            self.test.assertRegex(uri[len(self.memory_root):],
+                                  r"^(preferences|entities|events)/auto-capture/ac_[a-f0-9]{12}\.md$")
+        elif uri and uri != self.root:
             self.test.assertRegex(uri, "^" + re.escape(self.root) + r"/[a-f0-9]{32}\.md$")
         res = Mock()
         self.http.return_value.getresponse.return_value = res
@@ -53,14 +59,21 @@ class FamilyOV:
         if self.fail == route:
             return reply(code=503, error={"message": "private server details"})
         if route == "system/status":
-            return reply({"user": "family.test", "initialized": True})
+            return reply({"user": self.user, "initialized": True})
         if route == "fs/mkdir":
             return reply({"uri": self.root}) if not self.files else reply(code=409)
         if route == "content/read":
-            self.test.assertEqual(args["raw"], "true")
+            verifying_delete = len(self.requests) >= 2 and self.requests[-2][0] == "DELETE"
+            self.test.assertEqual(args["raw"], "false" if memory and not verifying_delete else "true")
             if uri in self.files:
                 return reply(self.files[uri])
             return reply(code=404, error={"code": "NOT_FOUND"})
+        if (method, route) == ("POST", "content/write"):
+            self.test.assertTrue(memory)
+            self.test.assertEqual(args["mode"], "replace")
+            if not self.drop:
+                self.files[uri] = args["content"].rstrip()
+            return reply({"uri": uri})
         if route == "content/batch-write":
             self.test.assertEqual(args["root_uri"], self.root)
             for op in args["operations"]:
@@ -83,5 +96,8 @@ class FamilyOV:
             return reply({"resources": [{"uri": f, "abstract": "过时的摘要"} for f in self.semantic]})
         if (method, route) == ("DELETE", "fs"):
             self.test.assertEqual(args["recursive"], "false")
+            self.test.assertEqual(args["wait"], "true")
+            if self.drop:
+                return reply({"uri": uri, "estimated_deleted_count": 0})
             return reply({"uri": uri, "estimated_deleted_count": int(self.files.pop(uri, None) is not None)})
         self.test.fail(f"unexpected OV request {method} {route}")

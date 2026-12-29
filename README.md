@@ -2,14 +2,13 @@
 
 **[查看产品介绍，试听 18 秒客厅实录](https://zhangga.github.io/home-agent/)**
 
-**[架构设计与验收条件](docs/design.md)是本项目唯一的设计依据。**
+**[架构设计与验收条件](docs/design.md)是本项目唯一的设计依据。** 开发前请阅读[开发手册](docs/development.md)。
 
 Home Agent 是家庭内部使用的语音与微信协同助理，坚持**体验优先、标准实例、零正则**原则：
 
 - **标准 SuperAgent 实例**：客厅助手「麦克」（`homeagent`）与按需启用的家庭成员个人助手均为标准 `ovsa` / SuperAgent 实例，共用同一套发行包、Skills 和 MCP 机制。
-- **统一 `home-mcp` 与双层家庭记忆**：
-  - **确定性事实层**（`~/.home-agent/household.db`，SQLite WAL）：任意物品位置、日程与周期提醒、课表、共享清单（买菜/购物/出行）、家庭成员档案（家长/成人/儿童角色）及 5 秒可取消传话，由标准 MCP 工具 `home-mcp` 读写，彻底取消手写正则与内部 hook。
-  - **家庭 OpenViking** 保存家庭共享资料、偏好、习惯与长期背景。个人助手和客厅通过 `home-mcp` 读写麦克的同一份共享资料。
+- **OpenViking 是唯一记忆系统。** 个人记忆留在个人空间。家庭共享资料、偏好、习惯与长期背景保存在麦克的家庭空间。个人助手和客厅通过 `home-mcp` 读写同一份共享资料。
+- **SQLite 管理业务状态。** `home-mcp` 通过 `~/.home-agent/household.db` 管理物品位置、日程与周期提醒、课表、共享清单、成员档案和传话投递。
 - **纯 I/O 客厅语音服务**：Mac 负责收音（支持客厅 XVF3800 无线阵列或 Mac 本机麦克风/耳机热切换）、本地 MLX/FunASR 转写、声纹个性化标签、本地快指令（停播、5 秒传话极速取消、报时、倒计时）以及按句流水线 TTS 播报（Kokoro MLX 或 Mac 系统语音）。
 
 ---
@@ -35,16 +34,16 @@ PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup status
 
 先确认 `ovsa` 已安装并有 `~/.ov-superagent/config.json`。在仓库根目录执行下列命令。首次注册和更新已有实例任选其一。
 
-**首次注册**必须同时选择运行时和模型。下面以 `codex` 为例，把「模型ID」替换成该运行时可用的模型。使用 Antigravity 时把 `codex` 换成 `agy`，从 `agy models` 选择模型。可先在注册命令末尾加 `--dry-run` 预览。
+**首次注册**需要运行时、模型和[家庭专用 OpenViking 连接文件](docs/config-guide.md#家庭共享资料连接和升级)。下面以 `codex` 为例，把「模型ID」替换成该运行时可用的模型。使用 Antigravity 时把 `codex` 换成 `agy`，从 `agy models` 选择模型。可先在注册命令末尾加 `--dry-run` 预览。
 
 ```bash
 PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup setup-mike \
-  --runtime codex --model "模型ID"
+  --runtime codex --model "模型ID" --ov-config ~/.ov-superagent/data/homeagent/ov.conf
 ovsa start homeagent
 ovsa status
 ```
 
-**已有麦克**直接运行 `setup-mike` 即可更新 `home-voice` 和 `home-mcp`。脚本优先沿用麦克当前的运行时和实际模型，离线时沿用已保存的配置。无法确定时会提示补充参数。
+**已有麦克**先确认麦克与个人助手使用独立的 OpenViking 用户。已有家庭连接的实例可直接运行 `setup-mike` 更新 `home-voice` 和 `home-mcp`。脚本优先沿用麦克当前的运行时和实际模型，离线时沿用已保存的配置。无法确定时会提示补充参数。
 
 ```bash
 PYTHONPATH=src .venv/bin/python -B -m home_agent.home_mcp_setup setup-mike --dry-run
@@ -93,6 +92,8 @@ ovsa restart homeagent --wait
 ---
 
 ## 开发与测试
+
+涉及记忆、共享或存储的改动，请按[开发手册](docs/development.md)核对数据归属并运行记忆回归测试。
 
 ```bash
 # 运行全部 Python 自动化测试（含 home-mcp、标准语音链路、Mac 本机音频与无线播报）

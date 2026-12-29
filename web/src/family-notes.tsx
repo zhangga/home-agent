@@ -45,7 +45,7 @@ export function FamilyNotesPanel({ refresh }: { refresh: number }) {
     setBusy(true)
     setNotice('')
     try {
-      const { deleted } = await householdApi.deleteNote(note.id)
+      const { deleted } = await householdApi.deleteNote(note)
       setNotice(deleted ? '已撤回这条共享资料。' : '这条资料已不在家庭共享记忆中。')
       setFilters({ ...filters })
     } catch (err) {

@@ -14,18 +14,18 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .family_notes import FamilyNotes, NOTE_ID
+from .family_notes import FamilyNotes, NOTE_ID, REVISION
 from .home_delivery import DEFAULT_OVSA_DIR, HouseholdDispatcher
 from .home_store import DEFAULT_DB_PATH, HouseholdStore, local_now
 from .school_notice import CHANGE_SCHEMA
 from .weather import fetch_weather_forecast
 
 SERVER_NAME = "home-mcp"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 
 FAMILY_NOTE_POLICY = (
     "本人交代共享或家庭用途明确的非敏感资料，提炼摘要保存到麦克的家庭 OpenViking。物品、日程、清单、课表用对应工具。"
-    "其他家庭资料、学校通知、错题本等调用 save_family_notes。只给我记、敏感或归属不明的内容不共享。更正查原编号，撤回用 delete_family_note。"
+    "其他家庭资料、学校通知、错题本等调用 save_family_notes。只给我记、敏感或归属不明的内容不共享。更正或撤回先查 id 和 revision，撤回用 delete_family_note。"
     "学校通知有明确的放假、复课、考试、放学变更或到校活动时，保存时同时提供 school_changes 同步日程与课表。仅要求摘录时不传。"
     "复习、听写、易错字直接查 find_family_notes，不能只查个人记忆。"
 )
@@ -156,6 +156,8 @@ TOOLS: list[dict[str, Any]] = [
                         "properties": {
                             "id": {"type": "string", "pattern": f"^{NOTE_ID}$",
                                    "description": "更正时提供 find_family_notes 中该条资料的原编号，保留原日期或指定新日期"},
+                            "revision": {"type": "string", "pattern": f"^{REVISION}$",
+                                         "description": "仅更正时必填，与 id 一起原样传回查询结果中的 revision。冲突时重新核对。"},
                             "category": {
                                 "type": "string", "enum": ["general", "study", "dictation"],
                                 "description": "general 日常家庭资料，study 学习错题，dictation 听写和易错字词。",
@@ -195,11 +197,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "delete_family_note",
-        "description": "家人要求撤回、删除某条家庭资料时，先用 find_family_notes 核对后按编号删除。仅影响家庭库。",
+        "description": "家人要求撤回、删除某条家庭资料时，先用 find_family_notes 核对后按编号和版本删除。仅影响家庭库。",
         "inputSchema": {
             "type": "object", "additionalProperties": False,
-            "properties": {"note_id": {"type": "string", "pattern": f"^{NOTE_ID}$"}},
-            "required": ["note_id"],
+            "properties": {
+                "note_id": {"type": "string", "pattern": f"^{NOTE_ID}$"},
+                "revision": {"type": "string", "pattern": f"^{REVISION}$"},
+            },
+            "required": ["note_id", "revision"],
         },
     },
     {
@@ -570,17 +575,21 @@ class HomeMcpService:
             return member["id"], member["name"]
         return target, target
 
+    def _check_guest_mode(self) -> None:
+        if self.source == "voice" and self.store.get_state()["guest_mode"]:
+            raise ValueError("访客模式下客厅暂停读写家庭资料、课表、日程和简报。")
+
     def call_tool(self, name: str, raw_args: Any = None) -> str:
         args = _decode_arguments(raw_args)
         # School material is also readable and editable through its linked records.
-        if self.source == "voice" and name in {
+        if name in {
             "save_family_notes", "find_family_notes", "delete_family_note",
             "list_schedules", "upsert_schedule", "update_schedule_status",
             "get_daily_courses", "list_timetable", "save_courses", "delete_course",
             "manage_course_day_override", "manage_course_breaks",
             "get_morning_briefing", "get_bedtime_summary",
-        } and self.store.get_state()["guest_mode"]:
-            raise ValueError("访客模式下客厅暂停读写家庭资料、课表、日程和简报。")
+        }:
+            self._check_guest_mode()
         actor_id, actor_name = self._actor_label()
 
         if name == "set_item_location":
@@ -655,34 +664,41 @@ class HomeMcpService:
                     raise ValueError("仅接受已核实适合全家共享的脱敏摘要。")
                 if ("school_changes" in args or "member" in args) and not args.get("school_changes"):
                     raise ValueError("请核对学校安排，不要传空变更")
-                plan = None
-                if "school_changes" in args:
-                    plan = self.store.prepare_school_changes(args["school_changes"], args.get("member"))
-                # Never hold a SQLite write lock over network I/O. A retry reuses
-                # the OV note IDs and the school event keys in the household DB.
-                ids = self.family_notes.save(args.get("notes"), added_by=actor_name, source=self.source)
-                result = {"ids": ids}
-                summary = f"家庭 OpenViking 已收录 {len(ids)} 条共享资料（含去重）。"
-                if plan:
-                    try:
-                        school = self.store.save_school_changes(*plan, added_by=actor_name)
-                    except Exception as exc:
-                        raise RuntimeError(
-                            f"{summary}编号 {', '.join(ids)}。日程和课表未同步，请核对后重试。{exc}"
-                        ) from exc
-                    summary += f"已同步 {len(school['schedule_ids'])} 项学校日程和对应课表安排，无额外推送。"
-                    result.update(school)
+                # Keep OV and calendar updates in the same order across workers.
+                # Only start the SQLite write transaction after OV readback.
+                with self.family_notes.mutation():
+                    self._check_guest_mode()  # A guest may have arrived during the lock wait.
+                    changes = None
+                    if "school_changes" in args:
+                        changes = self.store.prepare_school_changes(args["school_changes"], args.get("member"))
+                    ids = self.family_notes.save(args.get("notes"), added_by=actor_name, source=self.source)
+                    result = {"ids": ids}
+                    summary = f"家庭 OpenViking 已收录 {len(ids)} 条共享资料（含去重）。"
+                    if changes is not None:
+                        try:
+                            school = self.store.save_school_changes(
+                                child_id=changes.child_id, items=changes.items, added_by=actor_name,
+                            )
+                        except Exception as exc:
+                            raise RuntimeError(
+                                f"{summary}编号 {', '.join(ids)}。日程和课表未同步，请核对后重试。{exc}"
+                            ) from exc
+                        summary += f"已同步 {len(school['schedule_ids'])} 项学校日程和对应课表安排，无额外推送。"
+                        result.update(school)
                 return _render(summary, result)
             if name == "find_family_notes":
                 if args.keys() - {"category", "query", "note_date", "limit", "offset"}:
                     raise ValueError("不支持该查询条件，请按类别、日期或关键词查询。")
                 notes = self.family_notes.find(**args)
+                self._check_guest_mode()  # Keep results private if the mode changed during OV I/O.
                 summary = f"查到 {len(notes)} 条家庭资料。" if notes else "没有匹配的家庭资料，可去掉关键词或日期重查。"
                 return _render(summary, {"notes": notes})
             note_id = args.get("note_id")
-            if set(args) != {"note_id"}:
-                raise ValueError("请指定一条要删除的家庭资料编号。")
-            deleted = self.family_notes.delete(note_id)
+            if set(args) != {"note_id", "revision"}:
+                raise ValueError("请指定要删除的家庭资料编号和查询时的版本 revision。")
+            with self.family_notes.mutation():
+                self._check_guest_mode()
+                deleted = self.family_notes.delete(note_id, revision=args["revision"])
             return _render("已从家庭资料中删除。" if deleted else "未找到该条家庭资料。", {"deleted": deleted})
 
         if name == "add_list_items":

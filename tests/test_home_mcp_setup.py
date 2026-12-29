@@ -16,7 +16,8 @@ class HomeMcpSetupTest(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = self.root / "config.json"
         self.personal = {"id": "alice", "channel": "weixin", "primaryRuntime": "agy", "model": "agy:personal"}
-        self.mike = {"id": "homeagent", "port": 3749, "primaryRuntime": "agy", "model": "agy:old"}
+        self.mike = {"id": "homeagent", "port": 3749, "primaryRuntime": "agy", "model": "agy:old",
+                     "ovConfig": "data/homeagent/ov.conf"}
         self.live = self.enterContext(patch("home_agent.ovsa_status._live_router", return_value={}))
         self.write_agents(self.personal, self.mike)
 
@@ -61,6 +62,58 @@ class HomeMcpSetupTest(unittest.TestCase):
                     self.setup_mike(**options)
                 self.assert_untouched()
 
+    def test_setup_never_seeds_family_space_from_global_or_default_credentials(self):
+        global_conf = self.root / "ov-connection.json"
+        for first_setup in (True, False):
+            agents = [self.personal]
+            if not first_setup:
+                agents.append({k: v for k, v in self.mike.items() if k != "ovConfig"})
+            self.write_agents(*agents)
+            for has_global in (False, True):
+                with self.subTest(first_setup=first_setup, has_global=has_global):
+                    if has_global:
+                        global_conf.write_text('{"user":"personal"}')
+                    before = set(self.root.iterdir())
+                    with self.assertRaisesRegex(ValueError, "--ov-config"):
+                        self.setup_mike(runtime="codex", model="example")
+                    self.assertEqual(set(self.root.iterdir()), before)
+                    self.assertEqual(self.config.read_bytes(), self.original)
+                    if has_global:
+                        self.assertEqual(global_conf.read_text(), '{"user":"personal"}')
+                        global_conf.unlink()
+
+    def test_cli_selects_existing_family_credentials_without_copying_or_printing_them(self):
+        self.write_agents(self.personal)
+        family = self.root / "family.conf"
+        content = '{"url":"http://127.0.0.1:1933","account":"house","user":"family","api_key":"family-secret"}'
+        family.write_text(content)
+        args = ["--ovsa-dir", str(self.root), "setup-mike", "--runtime", "codex",
+                "--model", "example", "--ov-config", family.name]
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main([*args, "--dry-run"]), 0)
+            self.assertIn(str(family), output.getvalue())
+            self.assertEqual(set(self.root.iterdir()), {self.config, family})
+            self.assertEqual(self.config.read_bytes(), self.original)
+            self.assertEqual(main(args), 0)
+            self.assertNotIn("family-secret", output.getvalue())
+        self.setup_mike()
+        self.assertEqual(json.loads(self.config.read_bytes())["agents"][1]["ovConfig"], str(family))
+        self.assertEqual(family.read_text(), content)
+        self.assertFalse((self.root / "data" / "homeagent" / "ov.conf").exists())
+
+    def test_setup_rejects_missing_or_personal_family_target_before_writing(self):
+        private = self.root / "private.conf"
+        private.write_text('{"url":"http://127.0.0.1:1933","account":"house","user":"alice"}')
+        self.write_agents({**self.personal, "ovConfig": private.name})
+        duplicate = self.root / "copied.conf"
+        duplicate.write_bytes(private.read_bytes())
+        for target in (self.root / "missing.conf", private, duplicate):
+            with self.subTest(target=target):
+                with self.assertRaises(ValueError):
+                    self.setup_mike(runtime="codex", model="example", ov_config=target)
+                self.assertEqual(set(self.root.iterdir()), {self.config, private, duplicate})
+                self.assertEqual(self.config.read_bytes(), self.original)
+
     def test_rerun_prefers_live_router_and_mounts_its_mcp(self):
         self.live.return_value = {"runtime": "codex", "model": "alias", "resolvedModel": "live"}
         self.setup_mike()
@@ -79,9 +132,9 @@ class HomeMcpSetupTest(unittest.TestCase):
 
     def test_rerun_preserves_family_connection_and_never_reseeds_a_missing_config(self):
         custom = self.root / "family.conf"
-        original = b'{"user":"family"}'
+        original = b'{"url":"http://127.0.0.1:1933","account":"house","user":"family"}'
         custom.write_bytes(original)
-        (self.root / "ov-connection.json").write_text('{"user":"personal"}')
+        (self.root / "ov-connection.json").write_text('{"url":"http://127.0.0.1:1933","account":"house","user":"alice"}')
         default = self.root / "data" / "homeagent" / "ov.conf"
         for path in (custom, self.root / "offline.conf", default):
             with self.subTest(path=path):
@@ -93,11 +146,46 @@ class HomeMcpSetupTest(unittest.TestCase):
                 self.assertFalse((self.root / "offline.conf").exists())
                 self.assertFalse(default.exists())
 
+    def test_rerun_rejects_legacy_identity_collision_before_enabling_auto_recall(self):
+        global_conf = self.root / "ov-connection.json"
+        global_conf.write_text('{"url":"http://127.0.0.1:1933","account":"house","user":"alice"}')
+        copied = self.root / "legacy.conf"
+        copied.write_bytes(global_conf.read_bytes())
+        self.write_agents(self.personal, {**self.mike, "ovConfig": copied.name, "ovAutoRecall": False})
+        with self.assertRaisesRegex(ValueError, "个人"):
+            self.setup_mike()
+        self.assertEqual(set(self.root.iterdir()), {self.config, global_conf, copied})
+        self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_rerun_cannot_silently_replace_an_existing_family_binding(self):
+        another = self.root / "other-family.conf"
+        another.write_text('{"url":"http://127.0.0.1:1933","account":"house","user":"other-family"}')
+        with self.assertRaisesRegex(ValueError, "切换"):
+            self.setup_mike(ov_config=another)
+        self.assertEqual(set(self.root.iterdir()), {self.config, another})
+        self.assertEqual(self.config.read_bytes(), self.original)
+
     def test_invalid_connection_does_not_silently_change_spaces(self):
         self.write_agents(self.personal, {**self.mike, "ovConfig": "  "})
         with self.assertRaisesRegex(ValueError, "ovConfig"):
             self.setup_mike()
         self.assert_untouched()
+
+    def test_setup_cannot_repurpose_a_personal_instance_with_its_private_credentials(self):
+        self.write_agents({**self.personal, "ovConfig": "private.conf"}, self.mike)
+        with self.assertRaisesRegex(ValueError, "个人"):
+            self.setup_mike(instance_id="alice", runtime="codex", model="example")
+        self.assert_untouched()
+
+    def test_all_voice_instances_must_share_homeagents_config(self):
+        other = {**self.mike, "id": "second", "channel": "home-voice", "port": 3750}
+        for agents in ((other,), (self.mike, {**other, "ovConfig": "unrelated.conf"})):
+            self.write_agents(*agents)
+            with self.assertRaisesRegex(ValueError, "homeagent"):
+                self.setup_mike(instance_id="second")
+            self.assert_untouched()
+        self.write_agents(self.mike, other)
+        self.assertEqual(self.setup_mike(instance_id="second")["ovConfig"], self.mike["ovConfig"])
 
     def test_explicit_selection_overrides_live_router(self):
         self.live.return_value = {"runtime": "agy", "model": "current"}
@@ -166,7 +254,7 @@ class HomeMcpSetupTest(unittest.TestCase):
         for rules in (MEMBER_RULE_MD, MIKE_RULE_MD, voice):
             for term in (
                 "家庭 OpenViking", "save_family_notes", "find_family_notes", "delete_family_note",
-                "shareable=true", "只给我记", "非敏感", "dictation", "school_changes", "until_notice=true",
+                "shareable=true", "只给我记", "非敏感", "dictation", "school_changes", "until_notice=true", "revision",
             ):
                 self.assertIn(term, rules)
             self.assertNotIn("默认共享", rules)

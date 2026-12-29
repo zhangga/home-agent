@@ -17,7 +17,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 
 from . import qa_settings
-from .family_notes import FamilyNotes
+from .family_notes import FamilyNotes, NoteConflict
 from .home_delivery import DEFAULT_OVSA_DIR, HouseholdDispatcher
 from .home_store import HouseholdStore
 from .hotwords import (
@@ -255,12 +255,16 @@ def _household_routes(
             return JSONResponse({"error": "暂时无法读取家庭 OpenViking 共享资料，请稍后刷新。"}, status_code=503)
 
     @app.delete("/api/household/notes/{note_id}")
-    def household_note_delete(note_id: str):
+    def household_note_delete(note_id: str, revision: str = ""):
+        if not revision:
+            return JSONResponse({"error": "缺少资料版本，请刷新后重新确认。"}, status_code=400)
         try:
-            deleted = FamilyNotes(ovsa_dir=ovsa_dir).delete(note_id)
+            deleted = FamilyNotes(ovsa_dir=ovsa_dir).delete(note_id, revision=revision)
             return {"deleted": deleted}
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        except NoteConflict:
+            return JSONResponse({"error": "资料已更正，请刷新后重新确认。"}, status_code=409)
         except RuntimeError:
             return JSONResponse({"error": "未能确认家庭 OpenViking 撤回结果，请刷新核对。"}, status_code=503)
 
