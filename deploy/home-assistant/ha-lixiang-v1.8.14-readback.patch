@@ -1,0 +1,69 @@
+diff --git a/custom_components/lixiang_auto/signals.py b/custom_components/lixiang_auto/signals.py
+--- a/custom_components/lixiang_auto/signals.py
++++ b/custom_components/lixiang_auto/signals.py
+@@ -208,7 +208,7 @@
+         name="空调开关",
+         freq=Freq.HIGH,
+         icon="mdi:air-conditioner",
+-        platforms=frozenset(),  # ★ 空调开关信号（climate 平台用，不建实体）
++        platforms=frozenset({"binary_sensor"}),  # Read-only FOffStatus with its own report time.
+         universal=True,
+     ),
+     "ac_set_temp": SignalSpec(
+diff --git a/custom_components/lixiang_auto/binary_sensor.py b/custom_components/lixiang_auto/binary_sensor.py
+--- a/custom_components/lixiang_auto/binary_sensor.py
++++ b/custom_components/lixiang_auto/binary_sensor.py
+@@ -192,6 +192,15 @@
+             self._attr_device_info = device_info
+
+     @property
++    def extra_state_attributes(self) -> dict | None:
++        if self.entity_description.key != "ac_on":
++            return super().extra_state_attributes
++        sig = (self.coordinator.data or {}).get("vss", {}).get("ac_on")
++        if not sig or self.is_on is None:
++            return None
++        return {"上报时间": sig["ts"]}
++
++    @property
+     def is_on(self) -> bool | None:
+         """根据 spec.semantics 判定开关状态（★ 架构方案 2.5）。
+
+@@ -215,6 +224,12 @@
+         if sig is None or sig.get("value") is None:
+             return None
+         val = sig.get("value")
++        if self.entity_description.key == "ac_on":
++            # No fan-speed inference, optimistic mode or truthy fallback for unknown codes.
++            if str(sig.get("ts") or "").strip() in ("", "0"):
++                return None
++            return {"0": False, "1": True, "0.0": False, "1.0": True,
++                    "false": False, "true": True}.get(str(val).strip().lower())
+         sem = getattr(self._spec, "semantics", Semantics.RAW)
+
+         # JSON 字段（原 "json:xxx" 编码）
+diff --git a/custom_components/lixiang_auto/sensor.py b/custom_components/lixiang_auto/sensor.py
+--- a/custom_components/lixiang_auto/sensor.py
++++ b/custom_components/lixiang_auto/sensor.py
+@@ -667,6 +667,21 @@
+         车辆离线/信号缺失时保留最后一帧有效数据，
+         避免 HA 界面出现大片 unknown。
+         """
++        key = self.entity_description.key
++        if key in ("ac_set_temp", "inside_temp"):
++            # Keep value and timestamp on the same VSS sample. Never reuse a sticky value.
++            sig = self._vss()
++            if not sig or sig.get("computed") or str(sig.get("ts") or "").strip() in ("", "0"):
++                return None
++            raw = sig.get("value")
++            if isinstance(raw, bool):
++                return None
++            try:
++                value = float(raw)
++            except (TypeError, ValueError, OverflowError):
++                return None
++            lo, hi = (16, 30) if key == "ac_set_temp" else (-60, 100)
++            return value if lo <= value <= hi else None
+         v = self._compute_value()
+         # ★ 数值型实体不能返回字符串（HA 会报 int()/float() 转换失败）
+         #   因此把 STATE_UNKNOWN 哨兵统一转成 None

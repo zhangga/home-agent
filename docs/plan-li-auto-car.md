@@ -1,6 +1,8 @@
 # 理想 i6 车控与 Home Assistant 通用底座接入实施方案（规划稿）
 
-> **文档定位**：本方案为 Home Agent 智能家居与车家联动的第一优先级实施蓝图，供在 Mac 端正式开工前核对与按里程碑推进。正式上线后，需将已生效的架构边界与验收条件同步回 [design.md](design.md)。
+> **原规划存档。** P0–P2 已实现[插件管理、HA 连接和 i6 只读车况](plugins.md)。验证进展见[实车只读核验](plugins.md#实车只读核验)和[模拟车辆测试](plugins.md#用真实集成和模拟车辆复验)。实际代码和部署以[架构设计](design.md#可选插件)为准。下文的 M0–M3 是原车控规划。旧稿中家庭表扩展、调度器钩子、最近声纹授权及通用 HA 写操作已由[接入评估](assessment-li-auto-car.md)修订，请勿据此直接部署。
+>
+> **2026-12-30 修订。** [P3 前排空调只读评估](assessment-li-auto-car.md#p3-前排空调只读评估)已按实车平台更正通道和调温行为。[P3.1 空调只读回读](plugins.md#p31-空调只读回读)已通过隔离助手核对实车记录。[P3.2 App 手动操作与实车观察](plugins.md#p32-app-手动操作与实车观察)已实测开机设温、调温与关机回读时延及过夜静置行为。[P3.3 前排空调控制](plugins.md#p33-前排空调控制)已按变化触发上报规律修订前置时效并在模拟车辆验证开关、调温和按需回读，默认关闭。下文的更大范围控制白名单和示例均为规划。
 >
 > **核心原则**：延续 [design.md](design.md) 的「体验优先、标准 MCP 即插即用、零侵入现有语音链路、零魔改 SuperAgent」。**只开放舒适类控车（空调、座椅加热/通风、方向盘加热），解锁、车窗、尾门等安全敏感动作第一版不暴露给模型。**
 
@@ -64,13 +66,13 @@ flowchart LR
 
 ## 3. 上游 `ha-lixiang` 能力与 i6 平台前置条件
 
-基于 `C3H3-AI/ha-lixiang`（v1.8.4+）源码与变更记录核实的关键事实：
+原规划基于 `C3H3-AI/ha-lixiang` v1.8.4+。以下平台分流和前排空调行为已按 v1.8.14 复核。
 
 | 项目 | 核实情况 | 对本方案的影响 |
 |---|---|---|
 | **只读车况** | 新平台走 VSS 信号服务（近 200 个信号：电量、续航、充电、门锁、四门四窗、车内外温度、空调/座椅状态、位置等），无需 LiMesh；默认每 60 秒轮询，车辆休眠时自动跳过 | HA 轮询间隔建议调至 **180–300 秒**；M1 只读能力无前置阻塞 |
-| **i6（8797 平台）控车通道** | 8797 平台（`hmi_platform == "1"`）的传统 HTTP `cmd/send` 通道对车控一律返回错误码 `2001`；需在 HA 集成选项中将车控方式切换为实验性的 **LiMesh** 通道并完成授权配置 | **M0 阶段需由用户在 HA 侧确认 LiMesh 是否可用**；若暂不具备条件，自动走第 7 节「只读降级路径」 |
-| **空调实体** | `climate` 实体（唯一 ID 后缀 `_climate_front`），模式支持 `off` / `cool` / `heat` / `auto`，温度 16–30 ℃，步长 0.5 | 通过 HA `climate.set_hvac_mode` 与 `climate.set_temperature` 控制 |
+| **i6 控车通道** | 本车 `hmi_platform=6`，前排空调走原有 HTTP 通道。值为 `1` 的 8797 平台才要求全部车控经 LiMesh | 按绑定车辆的 Hpcm 核对。平台未知时保持只读，不用试发指令判断 |
+| **空调实体** | `climate` 实体（唯一 ID 后缀 `_climate_front`），声明温度 16–30 ℃，步长 1 ℃。界面模式不保证能强制制冷或制热 | 关机时单独设温可能只改 HA 本地显示，开关状态未知时调温可能开机。两项均需按新上报核验 |
 | **快速制热/制冷/除霜** | `switch` 实体，唯一 ID 后缀 `_switch_ac_heat_fast`、`_switch_ac_cool_fast`、`_switch_ac_defrost` | 通过 `switch.turn_on` / `switch.turn_off` 控制 |
 | **座椅加热与通风** | `fan` 实体，三档 `low` / `medium` / `high`，按车型能力表自动创建（主驾 `seat_fl_heat` / `seat_fl_vent`、副驾 `seat_fr_heat` / `seat_fr_vent`、二排 `seat_sl_*` / `seat_sm_heat` / `seat_sr_*`；i6 无三排不会创建） | 通过 `fan.set_preset_mode` 与 `fan.turn_off` 控制；加热与通风互斥（同一座位开加热时先校验或按车端行为回读） |
 | **方向盘加热** | 支持分档车型为 `fan` 实体（`_fan_wheel_heat`，三档 `low` / `medium` / `high`），不支持分档车型为 `switch` 实体（`_switch_wheel_heat`） | 实体发现阶段按实际域自动适配 |
@@ -278,26 +280,9 @@ CREATE INDEX IF NOT EXISTS idx_car_schedules_run ON car_schedules(status, next_r
 
 正式写代码前，先在 Mac 上花约 1 小时完成 M0 环境摸底：
 
-### 6.1 部署 Home Assistant（参考编排）
+### 6.1 部署 Home Assistant
 
-安装 OrbStack 后，使用以下 `compose.yaml`（正式开工时落盘到 `deploy/home-assistant/compose.yaml`）：
-
-```yaml
-services:
-  homeassistant:
-    image: ghcr.io/home-assistant/home-assistant:stable
-    container_name: homeassistant
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8123:8123"
-    environment:
-      - TZ=Asia/Shanghai
-    volumes:
-      - ~/.home-agent/ha:/config
-    mem_limit: 1g
-```
-
-> 说明：绑定 `127.0.0.1:8123`（仅本机访问；如需手机局域网看 HA 界面可改为 `8123:8123`）。
+优先使用已有实例。选择本机托管时请按[插件说明](plugins.md)在本机管理页配置，单独启动[固定版本的专用容器](../deploy/home-assistant/compose.yaml)。持久化路径和实例名由插件管理，端口只绑定回环地址。
 
 ### 6.2 M0 验证项
 
@@ -305,10 +290,8 @@ services:
 2. 安装 HACS 并添加自定义仓库 `https://github.com/C3H3-AI/ha-lixiang`（最新版），重启 HA。
 3. 在「设置 → 设备与服务 → 添加集成」中搜索 `Li Auto`，用当前理想账号登录（完成短信验证），**将实时轮询间隔调整为 180–300 秒**。
 4. 核对 i6 实体已创建：电量、续航、充电状态、门锁、四门车窗、车内外温度、空调、前/后排座椅加热与通风、方向盘加热。
-5. （按需）评估并决定是否在集成选项中启用 LiMesh 车控通道：
-   - **若启用成功**：在 HA「开发者工具 → 动作」中分别手动执行一次开关空调、主驾座椅加热/通风、方向盘加热，记录从下发到状态翻转的实际耗时，并观察 24 小时确认手机 App 登录态与车辆休眠正常。
-   - **若暂不启用**：将 HA 集成的 `enable_control` 保持关闭，进入只读降级路径。
-6. 在 HA 个人资料页生成**长期访问令牌**（Long-Lived Access Token），准备写入 `~/.home-agent/ha.json`。
+5. 只读核对控制通道、账号权限和回读信号。保持 `enable_control` 关闭。任何实车操作独立安排并另行授权。
+6. 用插件设置中的专用 HA 长期访问令牌验证连接和设备统计。不要另存令牌副本。
 
 ---
 
@@ -323,7 +306,7 @@ services:
 | **M4 可选增强** | 订阅 `lixiang_auto_notification` 转发充电完成/低电量告警；离家距离查询 | 按需（约 1 天） | 充满电或低电量时车主微信收到推送 |
 
 - **核心开发量合计约 6–7 个开发日**（从 M0 打通后起算）。
-- **只读降级路径**：若 M0 阶段暂不启用 LiMesh，直接交付 **M1 + M3 的只读部分**（车况问答、晚间巡检、晨报低电量/温差提醒、管理页车况卡片），开发量约 **3 天**；控制模块代码预留开关，日后条件满足时只需切换配置即可开启。
+- **只读降级路径。** 平台、控制授权或回读尚未核实时仅交付只读部分。控制能力另行开发和验收。
 
 ---
 

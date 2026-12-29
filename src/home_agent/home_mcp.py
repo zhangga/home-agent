@@ -13,7 +13,7 @@ import sys
 import time
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .cn_calendar import parse_date_input
 from .family_notes import FamilyNotes, NOTE_ID, REVISION
@@ -565,6 +565,13 @@ def _render(summary: str, data: Any) -> str:
 class HomeMcpService:
     """Tool execution backend shared by stdio MCP server and tests."""
 
+    server_name = SERVER_NAME
+    server_version = SERVER_VERSION
+    instructions = FAMILY_NOTE_POLICY
+
+    def list_tools(self) -> list[dict]:
+        return self.review.tools(TOOLS) if self.review else TOOLS
+
     def __init__(
         self,
         store: HouseholdStore,
@@ -1049,7 +1056,16 @@ class HomeMcpService:
         )
 
 
-def handle_rpc_message(service: HomeMcpService, message: Any) -> dict[str, Any] | None:
+class StdioService(Protocol):
+    server_name: str
+    server_version: str
+    instructions: str
+
+    def list_tools(self) -> list[dict]: ...
+    def call_tool(self, name: str, arguments: dict | None, /) -> str: ...
+
+
+def handle_rpc_message(service: StdioService, message: Any) -> dict[str, Any] | None:
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         rid = message.get("id") if isinstance(message, dict) else None
         return None if rid is None else {
@@ -1062,25 +1078,26 @@ def handle_rpc_message(service: HomeMcpService, message: Any) -> dict[str, Any] 
     if rid is None:
         return None  # JSON-RPC notification (e.g. notifications/initialized)
 
+    params = message.get("params") or {}
+    if not isinstance(params, dict):
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params"}}
     if method == "initialize":
-        protocol = (message.get("params") or {}).get("protocolVersion") or "2025-06-18"
+        protocol = params.get("protocolVersion") or "2025-06-18"
         return {
             "jsonrpc": "2.0",
             "id": rid,
             "result": {
                 "protocolVersion": protocol,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-                "instructions": FAMILY_NOTE_POLICY,
+                "serverInfo": {"name": service.server_name, "version": service.server_version},
+                "instructions": service.instructions,
             },
         }
     if method == "ping":
         return {"jsonrpc": "2.0", "id": rid, "result": {}}
     if method == "tools/list":
-        tools = service.review.tools(TOOLS) if service.review else TOOLS
-        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}}
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": service.list_tools()}}
     if method == "tools/call":
-        params = message.get("params") or {}
         tool_name = params.get("name")
         if not isinstance(tool_name, str) or not tool_name:
             return {
@@ -1108,7 +1125,7 @@ def handle_rpc_message(service: HomeMcpService, message: Any) -> dict[str, Any] 
     }
 
 
-def serve_stdio(service: HomeMcpService, *, stdin=None, stdout=None) -> None:
+def serve_stdio(service: StdioService, *, stdin=None, stdout=None) -> None:
     inp = stdin or sys.stdin
     out = stdout or sys.stdout
     for raw_line in inp:

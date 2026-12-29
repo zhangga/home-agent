@@ -1,0 +1,19 @@
+# Only used after explicitly choosing managed mode and requesting start.
+services:
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:2026.12.4
+    restart: unless-stopped
+    stop_grace_period: 60s
+    mem_limit: 1g
+    environment:
+      TZ: Asia/Shanghai
+    labels:
+      io.home-agent.owner: "${HOME_AGENT_HA_OWNER:?missing managed instance}"
+    ports:
+      - "127.0.0.1:${HOME_AGENT_HA_PORT:?missing local port}:8123"
+    volumes:
+      - type: bind
+        source: "${HOME_AGENT_HA_CONFIG:?missing config path}"
+        target: /config
+        bind:
+          create_host_path: false

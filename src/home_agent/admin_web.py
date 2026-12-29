@@ -717,6 +717,31 @@ def create_app(
     async def health():
         return {"ok": True}
 
+    # Local admin only. Neither startup nor dashboard polling imports a device integration.
+    @app.get("/api/plugins")
+    @app.post("/api/plugins/{plugin}/{action}")
+    async def plugins(request: Request, plugin: str = "", action: str = ""):
+        from .plugins import CATALOG, PluginError
+        from .plugins.manager import PluginManager
+
+        if store is None:
+            return JSONResponse({"error": "家庭服务尚未启用。"}, status_code=503)
+        try:
+            if request.method == "GET":
+                return await asyncio.to_thread(
+                    lambda: [PluginManager(key, store.db_path, ovsa_dir).status() for key in CATALOG]
+                )
+            data = await _payload(request)
+            if data is None:
+                raise PluginError("插件设置格式无效或过长。")
+            manager = PluginManager(plugin, store.db_path, ovsa_dir)
+            return await asyncio.to_thread(manager.perform, action, data)
+        except PluginError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except Exception:
+            # Never echo credentials, raw HA responses, file contents or Docker diagnostics.
+            return JSONResponse({"error": "插件暂不可用，请检查本机配置和权限。"}, status_code=503)
+
     @app.api_route("/api/auto-capture", methods=["GET", "PUT"])
     async def auto_capture_route(request: Request):
         try:

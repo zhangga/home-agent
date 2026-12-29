@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity,
@@ -24,6 +24,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Puzzle,
   Radio,
   RotateCcw,
   ScanFace,
@@ -49,14 +50,15 @@ import { PairPhone, PhoneAccess, PhoneSession } from './phone-access'
 import { QaModel } from './qa-model'
 import { ConfigGuide } from './config-guide'
 
-type Page = 'home' | 'family' | 'speech' | 'memory' | 'qa-model' | 'members' | 'auto-capture' | 'guide'
+const Plugins = lazy(() => import('./plugins'))
+type Page = 'home' | 'family' | 'speech' | 'memory' | 'qa-model' | 'members' | 'auto-capture' | 'guide' | 'plugins'
 const nav: [Page, string, LucideIcon][] = [
   ['home', '总览', House],
   ['memory', '家庭记忆', BookOpen],
   ['family', '声纹设置', UsersRound],
   ['speech', '语音识别', AudioLines],
 ]
-if (!onPhone) nav.push(['qa-model', '语音与播报', MessagesSquare])
+if (!onPhone) nav.push(['qa-model', '语音与播报', MessagesSquare], ['plugins', '插件', Puzzle])
 type Dialog = {
   kind: 'phone' | 'help' | 'setup' | 'test' | 'cancel' | 'forget' | 'rename' | 'switch'
   member?: Member
@@ -939,6 +941,8 @@ function App() {
               <Family {...props} />
             ) : page === 'qa-model' && !onPhone ? (
               <QaModel />
+            ) : page === 'plugins' && !onPhone ? (
+              <Suspense fallback={<p>正在读取插件设置…</p>}><Plugins /></Suspense>
             ) : page === 'guide' ? (
               <ConfigGuide />
             ) : (
@@ -946,7 +950,7 @@ function App() {
             )}
             <footer>
               <LockKeyhole size={14} />
-              {onPhone ? 'Mac 本地处理' : page === 'qa-model' ? '仅限 Mac 本机设置' : '本机处理'} <span /> 音频不保存
+              {onPhone ? 'Mac 本地处理' : page === 'qa-model' || page === 'plugins' ? '仅限 Mac 本机设置' : '本机处理'} <span /> 音频不保存
               {!onPhone && (
                 <>
                   {' '}<span />{' '}

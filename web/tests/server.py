@@ -5,6 +5,7 @@ import math
 import os
 import tempfile
 import time
+from contextlib import ExitStack
 from ipaddress import IPv4Network
 from itertools import cycle
 from pathlib import Path
@@ -107,6 +108,7 @@ class SimulatedVoice(VoiceSession):
 dist = Path(os.environ.get("HOME_AGENT_TEST_DIST", Path(__file__).resolve().parents[1] / "dist")).resolve()
 with (
     tempfile.TemporaryDirectory() as td,
+    ExitStack() as mocks,
     patch("home_agent.admin_web.create_app", lambda *args, **kw: create_app(*args, dist=dist, ovsa_dir=Path(td) / "ovsa", **kw)),
     patch("home_agent.admin_web.phone_app", lambda *args, **kw: phone_app(*args, dist=dist, **kw)),
     patch("home_agent.speaker_models.available", return_value=True),
@@ -116,6 +118,9 @@ with (
 ):
     os.chdir(td)
     os.environ.setdefault("HOME_AGENT_WEATHER_OFFLINE", "1")
+    if not os.environ.get("HOME_AGENT_TEST_I6"):
+        from fixtures.lixiang import FakeHA
+        FakeHA().install(mocks.enter_context).add_climate()
     ovsa_dir = Path(td) / "ovsa"
     (ovsa_dir / "data" / "alice").mkdir(parents=True, exist_ok=True)
     (ovsa_dir / "config.json").write_text(json.dumps({

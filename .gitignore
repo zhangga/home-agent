@@ -43,6 +43,18 @@ esp32/.pio/
 *.sqlite3
 *.sqlite3-*
 
+# Private plugin state when HOME_AGENT_DB points inside a checkout
+**/plugins/home_assistant/settings.json
+**/plugins/home_assistant/config-*/
+**/plugins/home_assistant/.lock
+**/plugins/home_assistant/.service.lock
+**/plugins/home_assistant/.session-*
+**/plugins/home_car/settings.json
+**/plugins/home_car/.lock
+**/plugins/home_car/.climate.lock
+**/plugins/home_car/climate-commands.json
+**/plugins/home_car/.session-*
+
 # Local admin console
 /web/node_modules/
 /web/dist/

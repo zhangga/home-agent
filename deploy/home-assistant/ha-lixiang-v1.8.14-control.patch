@@ -1,0 +1,68 @@
+diff --git a/custom_components/lixiang_auto/__init__.py b/custom_components/lixiang_auto/__init__.py
+--- a/custom_components/lixiang_auto/__init__.py
++++ b/custom_components/lixiang_auto/__init__.py
+@@ -186,5 +186,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+       就可能需要访问 /lixiang-login（首次登录场景）。
+     """
+     hass.data.setdefault(DOMAIN, {})
++    from .home_agent_front_ac import register
++    register(hass)
+     try:
+         from .auth_web import async_register_login_views
+diff --git a/custom_components/lixiang_auto/climate.py b/custom_components/lixiang_auto/climate.py
+--- a/custom_components/lixiang_auto/climate.py
++++ b/custom_components/lixiang_auto/climate.py
+@@ -235,6 +235,8 @@ class LiCarClimate(CoordinatorEntity, ClimateEntity):
+     @property
+     def extra_state_attributes(self) -> dict:
++        from .home_agent_front_ac import enabled
+         attrs: dict = {
++            "home_agent_front_ac": "v1" if enabled(self) else None,
+             "countdown_minutes": AC_COUNTDOWN,
+             "ac_ctrl_type": AC_TYPE_FRONT,
+         }
+diff --git a/custom_components/lixiang_auto/li_api.py b/custom_components/lixiang_auto/li_api.py
+--- a/custom_components/lixiang_auto/li_api.py
++++ b/custom_components/lixiang_auto/li_api.py
+@@ -3009,5 +3009,6 @@
+             EP_AC_APPOINTMENT, {"vin": self._vin, **body}, "预约空调")
+ 
+-    def send_command_raw(self, command_key: str, command_data: dict | None = None) -> dict:
++    def send_command_raw(self, command_key: str, command_data: dict | None = None,
++                         *, single_attempt: bool = False) -> dict:
+         """仅下发命令, 不轮询结果. 返回 cmd/send 的原始响应.
+ 
+@@ -3056,9 +3057,13 @@
+             if getattr(self, "_guard", None) is not None:
+                 self._guard.assert_current(_guard_ticket)
+-            return self._signed_call(
++            send = self._signed_call_raw if single_attempt else self._signed_call
++            return send(
+                 "POST", EP_CMD_SEND,
+                 json.dumps(body, separators=(",", ":")),
+                 self._get_mesh_token(),
+             )
++
++        if single_attempt:
++            return _do()
+ 
+         def _refresh_body() -> None:
+@@ -3313,4 +3318,5 @@
+         wake: bool = True,
+         poll: bool = True,
++        single_attempt: bool = False,
+         timeout: float = 60.0,
+         poll_interval: float = 2.0,
+@@ -3380,6 +3386,11 @@
+ 
+         try:
+-            resp = self.send_command_raw(command_key, command_data)
++            if single_attempt:
++                resp = self.send_command_raw(command_key, command_data, single_attempt=True)
++            else:
++                resp = self.send_command_raw(command_key, command_data)
+         except LiApiError as err:
++            if single_attempt:
++                raise
+             # ★ 2026-10-18：家人/授权账号发车控 → cmd/send 返回 HTTP 503，
+             #   但真实原因是【服务端按角色拒绝】（同一辆车走 send-command 通道

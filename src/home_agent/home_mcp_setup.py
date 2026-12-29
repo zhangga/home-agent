@@ -21,6 +21,7 @@ from .home_delivery import DEFAULT_OVSA_DIR
 from .home_mcp import build_mcp_config_snippet
 from .home_store import DEFAULT_DB_PATH, HouseholdStore
 from .home_voice_connector import DEFAULT_SOCKET_PATH
+from .mcp_config import mounted
 from .ovsa_status import mike_router, read_ovsa_agents
 from .weixin_review import ACTION_ENV, REVIEW_ACTIONS
 
@@ -107,6 +108,14 @@ MIKE_RULE_MD = """# 客厅家庭助手「麦克」（home_agent MCP）
 def _runtime_from_selector(model: str) -> str:
     prefix, sep, _ = model.partition(":")
     return prefix if sep and prefix in MCP_RUNTIMES else ""
+
+
+def _home_mounted(ovsa_dir: Path, aid: str, agent: dict) -> bool:
+    workspace = Path(agent.get("workspace") or ovsa_dir / "workspaces" / aid).expanduser()
+    voice = aid == "homeagent" or agent.get("channel") == "home-voice"
+    runtime = mike_router(agent)["runtime"] if voice else agent.get("primaryRuntime")
+    runtime = runtime or _runtime_from_selector(agent.get("model") or "")
+    return mounted(workspace, runtime, "home_agent")
 
 
 def _resolve_mike_route(
@@ -581,10 +590,7 @@ def main(argv: list[str] | None = None) -> int:
                     "displayName": a.get("displayName"),
                     "runtime": a.get("primaryRuntime"),
                     "workspace": a.get("workspace"),
-                    "home_mcp_mounted": (
-                        (Path(a["workspace"]) / ".agents" / "mcp_config.json").is_file()
-                        or (Path(a["workspace"]) / ".codex" / "config.toml").is_file()
-                    ) if a.get("workspace") else False,
+                    "home_mcp_mounted": _home_mounted(ovsa_dir, aid, a),
                 }
                 for aid, a in agents.items()
             },
