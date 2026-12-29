@@ -61,6 +61,17 @@ export type SharedListItem = {
   updated_at: string
 }
 
+export type FamilyNote = {
+  id: string
+  category: 'general' | 'study' | 'dictation'
+  title: string
+  content: string
+  note_date: string
+  added_by: string
+  source: string
+  created_at: string
+}
+
 export type RelayMessage = {
   id: string
   sender_id: string
@@ -118,6 +129,7 @@ export type CourseEntry = {
 export type CourseBreak = {
   id: number
   member_id: string
+  source?: string
   title: string
   start_date: string
   end_date: string
@@ -130,6 +142,7 @@ export type CourseBreak = {
 export type CourseDayOverride = {
   id: number
   member_id: string
+  source?: string
   target_date: string
   kind: 'note' | 'skip_all' | 'skip_school' | 'skip_extracurricular' | 'use_weekday'
   extra_note: string
@@ -326,6 +339,18 @@ async function call<T>(path: string, method: 'GET' | 'POST' | 'PUT' | 'DELETE' =
 
 export const householdApi = {
   snapshot: () => call<HouseholdSnapshot>('/api/household'),
+  findNotes: ({ category, query, limit, offset }: {
+    category: FamilyNote['category'] | ''
+    query: string
+    limit: number
+    offset: number
+  }) => {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+    if (category) params.set('category', category)
+    if (query) params.set('query', query)
+    return call<{ notes: FamilyNote[]; has_more: boolean }>(`/api/household/notes?${params}`)
+  },
+  deleteNote: (id: string) => call<{ deleted: boolean }>(`/api/household/notes/${id}`, 'DELETE'),
   setGuestMode: (enabled: boolean) => call<HouseholdState>('/api/household/guest-mode', 'POST', { enabled }),
   upsertMember: (payload: {
     id: string
@@ -392,6 +417,8 @@ export const householdApi = {
     pause_school?: boolean
     pause_extracurricular?: boolean
   }) => call<CourseBreak>('/api/household/timetable/breaks', 'POST', payload),
+  resumeCourseBreak: (id: number, resume_date: string) =>
+    call<CourseBreak>(`/api/household/timetable/breaks/${id}/resume`, 'POST', { resume_date }),
   deleteCourseBreak: (id: number) =>
     call<{ deleted: boolean }>(`/api/household/timetable/breaks/${id}`, 'DELETE'),
   addCourseOverride: (payload: {

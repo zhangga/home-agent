@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import secrets
 import socket
@@ -16,6 +17,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 
 from . import qa_settings
+from .family_notes import FamilyNotes
 from .home_delivery import DEFAULT_OVSA_DIR, HouseholdDispatcher
 from .home_store import HouseholdStore
 from .hotwords import (
@@ -233,6 +235,34 @@ def _household_routes(
             return await asyncio.to_thread(_household_snapshot, need_store(), ovsa_dir)
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=503)
+
+    # Only the loopback app registers these routes. Run blocking OpenViking
+    # requests in FastAPI's thread pool, independently of dashboard polling.
+    @app.get("/api/household/notes")
+    def household_notes(
+        category: str | None = None, query: str | None = None, limit: int = 20, offset: int = 0,
+    ):
+        if not 1 <= limit <= 50 or offset < 0:
+            return JSONResponse({"error": "请核对分页范围。"}, status_code=400)
+        try:
+            notes = FamilyNotes(ovsa_dir=ovsa_dir).find(
+                category=category or None, query=query or None, limit=limit + 1, offset=offset,
+            )
+            return {"notes": notes[:limit], "has_more": len(notes) > limit}
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except RuntimeError:
+            return JSONResponse({"error": "暂时无法读取家庭 OpenViking 共享资料，请稍后刷新。"}, status_code=503)
+
+    @app.delete("/api/household/notes/{note_id}")
+    def household_note_delete(note_id: str):
+        try:
+            deleted = FamilyNotes(ovsa_dir=ovsa_dir).delete(note_id)
+            return {"deleted": deleted}
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except RuntimeError:
+            return JSONResponse({"error": "未能确认家庭 OpenViking 撤回结果，请刷新核对。"}, status_code=503)
 
     @app.post("/api/household/guest-mode")
     async def household_guest(request: Request):
@@ -472,6 +502,18 @@ def _household_routes(
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=503)
 
+    @app.post("/api/household/timetable/breaks/{break_id}/resume")
+    async def household_timetable_resume(break_id: int, request: Request):
+        body = await _payload(request)
+        if not body or set(body) != {"resume_date"}:
+            return JSONResponse({"error": "请指定复课日期。"}, status_code=400)
+        try:
+            return await asyncio.to_thread(need_store().resume_course_break, break_id, body["resume_date"])
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=503)
+
     @app.delete("/api/household/timetable/breaks/{break_id}")
     async def household_timetable_break_delete(break_id: int):
         try:
@@ -660,8 +702,9 @@ def create_app(
     *,
     phones=None,
     store: HouseholdStore | None = None,
-    ovsa_dir: Path = DEFAULT_OVSA_DIR,
+    ovsa_dir: Path | None = None,
 ) -> FastAPI:
+    ovsa_dir = Path(ovsa_dir or os.environ.get("HOME_AGENT_OVSA_DIR") or DEFAULT_OVSA_DIR).expanduser()
     host = f"{_HOST}:{port}"
     app = _base_app(host, dist)
     _household_routes(app, store, runtime=runtime, ovsa_dir=ovsa_dir)

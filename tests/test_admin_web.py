@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from home_agent.admin_web import create_app, start_admin
+from home_agent.admin_web import create_app, phone_app, start_admin
 
 
 ORIGIN = "http://127.0.0.1:8765"
@@ -178,6 +178,62 @@ class AdminWebTests(unittest.TestCase):
             config.write_text("{", encoding="utf-8")
             unknown = client.get("/api/wake").json()["agent"]
             self.assertEqual((unknown["runtime"], unknown["model"], unknown["runtimeSource"]), ("", "", "unknown"))
+
+    @patch("home_agent.admin_web.FamilyNotes")
+    def test_shared_notes_use_family_openviking_only_on_request(self, family_notes):
+        from home_agent.home_store import HouseholdStore
+
+        root = self.dist.parent
+        app = create_app(self.runtime, store=HouseholdStore(root / "household.db"), ovsa_dir=root)
+        client = self.enterContext(TestClient(app, base_url=ORIGIN))
+        with patch("home_agent.admin_web.fetch_weather_forecast", return_value=None):
+            self.assertNotIn("notes", client.get("/api/household").json())
+        family_notes.assert_not_called()
+        notes = family_notes.return_value
+        first = {"id": "a" * 32, "title": "听写", "content": "葡萄"}
+        second = {"id": "b" * 32, "title": "数学", "content": "葡萄分组"}
+        notes.find.side_effect = [[first, second], [second], ValueError("资料类别无效")]
+        path = "/api/household/notes"
+        page = client.get(path, params={"category": "study", "query": "葡萄", "limit": 1})
+        self.assertEqual(page.headers["cache-control"], "no-store")
+        self.assertEqual(page.json(), {"notes": [first], "has_more": True})
+        family_notes.assert_called_once_with(ovsa_dir=root)
+        notes.find.assert_called_once_with(category="study", query="葡萄", limit=2, offset=0)
+        page = client.get(path, params={"category": "", "offset": 1, "limit": 50})
+        self.assertEqual(page.json(), {"notes": [second], "has_more": False})
+        notes.find.assert_called_with(category=None, query=None, limit=51, offset=1)
+        for bad in ({"category": "other"}, {"limit": 0}, {"limit": 51}, {"offset": -1}):
+            self.assertEqual(client.get(path, params=bad).status_code, 400)
+        target = f"{path}/{first['id']}"
+        self.assertEqual(client.delete(target).status_code, 403)
+        self.assertEqual(client.get(path, headers={"Origin": "null"}).status_code, 403)
+        notes.delete.assert_not_called()
+        notes.delete.return_value = True
+        self.assertEqual(client.delete(target, headers={"Origin": ORIGIN}).json(), {"deleted": True})
+        notes.delete.assert_called_once_with(first["id"])
+
+    @patch("home_agent.admin_web.FamilyNotes")
+    def test_shared_notes_openviking_failure_is_not_an_empty_page(self, family_notes):
+        family_notes.side_effect = RuntimeError("private")
+        path = "/api/household/notes"
+        root = self.dist.parent
+        with patch.dict("os.environ", HOME_AGENT_OVSA_DIR=str(root)):
+            client = self.enterContext(TestClient(create_app(self.runtime), base_url=ORIGIN))
+        for response in (client.get(path), client.delete(path + "/" + "a" * 32, headers={"Origin": ORIGIN})):
+            self.assertEqual(response.status_code, 503)
+            self.assertIn("OpenViking", response.json()["error"])
+            self.assertNotIn("private", response.text)
+        family_notes.assert_called_with(ovsa_dir=root)
+
+    def test_phone_listener_has_no_notes_routes(self):
+        session = Mock()
+        session.network.address = "192.168.36.23"
+        session.network.allows.return_value = True
+        session.closed.is_set.return_value = False
+        origin = f"https://{session.network.address}:8766"
+        with TestClient(phone_app(session, 8766), base_url=origin, headers={"Origin": origin}) as phone:
+            self.assertEqual(phone.get("/api/household/notes").status_code, 404)
+            self.assertEqual(phone.delete("/api/household/notes/" + "a" * 32).status_code, 404)
 
     def test_household_api_crud_and_guest_mode(self):
         from home_agent.home_store import HouseholdStore
