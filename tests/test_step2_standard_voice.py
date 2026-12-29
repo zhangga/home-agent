@@ -100,10 +100,10 @@ class _FakeGate:
         return 1
 
 
-class SpokenTransitionTest(unittest.TestCase):
+class _RoomVoiceCase(unittest.TestCase):
     """Exercise the external action, Unix socket, wake worker and player together."""
 
-    def setUp(self):
+    def setUp(self, *, prewarm_followups=False):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -123,7 +123,7 @@ class SpokenTransitionTest(unittest.TestCase):
         self.player = _FakePlayer()
         self.wake = StandardVoiceWake(
             self.player, _FakeGate(), HouseholdStore(self.root / "home.db"), self.bridge, flag,
-            warmup=lambda: None,
+            warmup=lambda: None, prewarm_followups=prewarm_followups,
         )
         self.wake.family_notes = FamilyNotes(self.root)
         self.addCleanup(self.wake.close)
@@ -134,29 +134,6 @@ class SpokenTransitionTest(unittest.TestCase):
         while not condition() and time.monotonic() < end:
             time.sleep(0.01)
         self.assertTrue(condition())
-
-    def test_health_probe_reconnects_an_idle_unresponsive_bridge(self):
-        self.assertTrue(self.bridge.probe())
-        generation = self.bridge.playback_session()[0]
-        with patch.object(self.bridge, "_send", return_value=True):
-            self.assertFalse(self.bridge.probe(timeout=.1))
-        self.assertTrue(self.bridge.recover())
-        self.wait_for(lambda: self.bridge.connected and self.bridge.playback_session()[0] > generation, timeout=4)
-        self.assertTrue(self.bridge.probe())
-        self.assertFalse(self.bridge.recover())
-
-    def test_announcement_send_delay_does_not_disable_wake_or_confirm_failed_audio(self):
-        with patch.object(self.player, "speak", side_effect=[PlaybackError("send_late"), True]), \
-                patch("builtins.print") as output:
-            self.wake.enqueue_announcement("第一条测试", ignore_quiet_hours=True)
-            self.wake.enqueue_announcement("第二条测试", ignore_quiet_hours=True)
-            self.wait_for(lambda: output.call_count >= 2 or self.wake.failed)
-            self.assertTrue(self.wake.prepared)
-            self.assertFalse(self.wake.failed)
-            logs = [str(call.args[0]) for call in output.call_args_list]
-            self.assertIn("stage=announcement reason=send_late", logs[0])
-            self.assertIn("stage=announcement result=played", logs[1])
-            self.assertNotIn("测试", "".join(logs))
 
     def request(self, operation, **payload):
         result = self.connector.handle_core_request({
@@ -186,6 +163,170 @@ class SpokenTransitionTest(unittest.TestCase):
         self.say(text)
         self.wait_for(lambda: len(self.player.spoken) > count and self.wake.current is None)
         return self.player.spoken[-1]
+
+
+class ColdFollowupStartupTest(_RoomVoiceCase):
+    def setUp(self):
+        self.weights = self.enterContext(patch("home_agent.followup._weights", side_effect=[
+            TimeoutError("do not log model data"), np.eye(4),
+        ]))
+        self.review = self.enterContext(patch("home_agent.followup._classify_followup"))
+        self.logs = self.enterContext(patch("builtins.print"))
+        super().setUp(prewarm_followups=True)
+
+    def test_cold_weights_timeout_retries_once_without_triggering_chat(self):
+        self.wait_for(lambda: self.wake._warming is not None)
+        self.wake._warming.result(timeout=1)
+        self.assertEqual(self.weights.call_count, 2)
+        self.review.assert_not_called()
+        self.assertTrue(self.wake.prepared)
+        self.assertEqual(self.wake._warm_until, 0)
+        output = str(self.logs.call_args_list)
+        self.assertIn("stage=followup_warmup phase=weights result=ready", output)
+        self.assertNotIn("do not log model data", output)
+
+
+class FollowupPrewarmTest(_RoomVoiceCase):
+    def setUp(self):
+        weights = self.enterContext(patch("home_agent.followup._weights"))
+        self.embed = self.enterContext(patch("home_agent.followup._embed"))
+        self.chat = self.enterContext(patch("home_agent.followup._ollama", return_value={
+            "done": True, "message": {"content": "1"},
+        }))
+        super().setUp(prewarm_followups=True)
+        self.wait_for(lambda: weights.called)
+
+    def test_slow_prewarm_does_not_block_answer_followup_or_stop(self):
+        self.say_and_wait("麦克，几点了")
+        self.embed.assert_not_called()
+        self.chat.assert_not_called()
+
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_prewarm(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            finished.set()
+            return self.chat.return_value
+
+        self.chat.side_effect = slow_prewarm
+        self.wake.judge = Mock(return_value="follow")
+        self.ask()
+        self.assertTrue(entered.wait(1))
+        self.reply("明天有雨。")
+        self.wait_for(lambda: "明天有雨。" in self.player.spoken and self.wake.current is None)
+        self.say("那后天呢？")
+        self.wake.judge.assert_called_once_with("明天天气怎么样？", "明天有雨。", "那后天呢？")
+        self.wait_for(lambda: "那后天呢" in self.events.getvalue())
+        self.say("停")
+        self.assertIsNone(self.wake.current)
+        self.assertFalse(finished.is_set())
+        self.chat.assert_called_once()
+
+    @patch("builtins.print")
+    def test_invalid_chat_does_not_report_ready_or_delay_next_warmup(self, logs):
+        self.chat.side_effect = [
+            {"done": False, "message": {"content": "1"}},
+            {"done": True, "message": {"content": "3"}},
+            {"done": True, "message": {"content": "0"}},
+        ]
+        ready = "stage=followup_warmup phase=models result=ready"
+        for count, city in enumerate(("上海", "北京"), start=1):
+            self.say(f"麦克，{city}天气怎么样？")
+            self.wait_for(lambda: self.chat.call_count == count)
+            self.wake._warming.result(timeout=1)
+            self.assertEqual(self.wake._warm_until, 0)
+            self.assertNotIn(ready, str(logs.call_args_list))
+
+        self.say("麦克，明天天气怎么样？")
+        self.wait_for(lambda: self.chat.call_count == 3)
+        self.wake._warming.result(timeout=1)
+        self.assertGreater(self.wake._warm_until, time.monotonic())
+        self.assertEqual(str(logs.call_args_list).count(ready), 1)
+
+    def test_failed_prewarm_retries_on_next_question(self):
+        self.embed.side_effect = [TimeoutError(), TimeoutError(), None]
+        self.ask()
+        self.wait_for(lambda: self.embed.called)
+        self.wake._warming.result(timeout=1)
+        self.assertEqual(self.embed.call_count, 2)
+        self.assertEqual(self.wake._warm_until, 0)
+        self.reply("明天有雨。")
+        self.wait_for(lambda: self.wake.current is None)
+        self.assertEqual(self.player.spoken, ["明天有雨。"])
+        self.chat.assert_not_called()
+        self.say("麦克，上海天气怎么样？")
+        self.wait_for(lambda: self.chat.called)
+        self.assertEqual(self.embed.call_count, 3)
+        self.assertTrue(self.wake.prepared)
+        self.assertFalse(self.wake.failed)
+
+    def test_stop_during_embed_skips_chat_and_allows_next_prewarm(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def hold_embed(texts):
+            entered.set()
+            release.wait(5)
+            if self.embed.call_count == 1:
+                raise TimeoutError()
+
+        self.embed.side_effect = hold_embed
+        self.ask()
+        self.assertTrue(entered.wait(1))
+        warming = self.wake._warming
+        self.say("停")
+        release.set()
+        warming.result(timeout=1)
+        self.embed.assert_called_once()
+        self.chat.assert_not_called()
+        self.say("麦克，上海天气怎么样？")
+        self.wait_for(lambda: self.chat.called)
+        self.assertEqual(self.embed.call_count, 2)
+
+    def test_successful_prewarm_skips_nearby_turns_then_repeats_after_idle(self):
+        self.ask()
+        self.wait_for(lambda: self.chat.called)
+        self.wake._warming.result(timeout=1)
+        self.assertGreater(self.wake._warm_until, time.monotonic())
+        self.say("麦克，上海天气怎么样？")
+        self.wait_for(lambda: self.wake.current and self.wake.current.stream)
+        self.wake._warming.result(timeout=1)
+        self.embed.assert_called_once()
+        self.chat.assert_called_once()
+
+        with self.wake.lock:
+            self.wake._warm_until = 0
+        self.say("麦克，北京天气怎么样？")
+        self.wait_for(lambda: self.chat.call_count == 2)
+        self.wake._warming.result(timeout=1)
+        self.assertEqual(self.embed.call_count, 2)
+
+
+class SpokenTransitionTest(_RoomVoiceCase):
+    def test_health_probe_reconnects_an_idle_unresponsive_bridge(self):
+        self.assertTrue(self.bridge.probe())
+        generation = self.bridge.playback_session()[0]
+        with patch.object(self.bridge, "_send", return_value=True):
+            self.assertFalse(self.bridge.probe(timeout=.1))
+        self.assertTrue(self.bridge.recover())
+        self.wait_for(lambda: self.bridge.connected and self.bridge.playback_session()[0] > generation, timeout=4)
+        self.assertTrue(self.bridge.probe())
+        self.assertFalse(self.bridge.recover())
+
+    def test_announcement_send_delay_does_not_disable_wake_or_confirm_failed_audio(self):
+        with patch.object(self.player, "speak", side_effect=[PlaybackError("send_late"), True]), \
+                patch("builtins.print") as output:
+            self.wake.enqueue_announcement("第一条测试", ignore_quiet_hours=True)
+            self.wake.enqueue_announcement("第二条测试", ignore_quiet_hours=True)
+            self.wait_for(lambda: output.call_count >= 2 or self.wake.failed)
+            self.assertTrue(self.wake.prepared)
+            self.assertFalse(self.wake.failed)
+            logs = [str(call.args[0]) for call in output.call_args_list]
+            self.assertIn("stage=announcement reason=send_late", logs[0])
+            self.assertIn("stage=announcement result=played", logs[1])
+            self.assertNotIn("测试", "".join(logs))
 
     def test_volume_control_uses_the_same_output_settings_without_model_or_followup_judge(self):
         self.wake.judge = Mock(return_value="ignore")

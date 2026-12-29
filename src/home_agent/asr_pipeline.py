@@ -363,6 +363,7 @@ def main() -> None:
                     path,
                     synth=runtime.tts.synthesize,
                     warmup=runtime.tts.prepare,
+                    prewarm_followups=True,
                     stats=runtime.capture,
                     on_ambient=auto_capture.observe_ambient,
                     suspended=runtime._wake_suspended,

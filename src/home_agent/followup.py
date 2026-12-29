@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import http.client
 import json
+import threading
 from functools import cache
+from typing import Callable
 
 import numpy as np
 
@@ -53,7 +55,11 @@ def _ollama(path: str, payload: dict, *, timeout: float = 3) -> dict:
 
 
 def _embed(texts: list[str]) -> np.ndarray:
-    result = _ollama("/api/embed", {"model": "qwen3-embedding:0.6b", "input": texts, "truncate": False})
+    # The longest input is 320 characters, up to 1,281 tokens with byte fallback.
+    result = _ollama("/api/embed", {
+        "model": "qwen3-embedding:0.6b", "input": texts, "truncate": False,
+        "options": {"num_ctx": 1536},
+    })
     vectors = np.asarray(result["embeddings"], dtype=float)
     if vectors.shape != (len(texts), 1024) or not np.isfinite(vectors).all():
         raise ValueError("invalid embedding batch")
@@ -69,6 +75,16 @@ def _weights() -> np.ndarray:
     x = _embed([text for group in _EXAMPLES for text in group])
     y = np.repeat(np.eye(len(_EXAMPLES)), [len(group) for group in _EXAMPLES], axis=0)
     return x.T @ np.linalg.solve(x @ x.T + 0.45 * np.eye(len(x)), y)
+
+
+_weights_lock = threading.Lock()
+
+
+def prepare_followup_weights() -> np.ndarray:
+    # functools.cache alone can run two first calls concurrently. Only share
+    # the required fit, never make a live check wait for optional warmup I/O.
+    with _weights_lock:
+        return _weights()
 
 
 _FOLLOWUP_PROMPT = """你是客厅语音助手的追问判断器。根据上一轮问答，判断刚听到的新话语是不是对助手说的。只输出数字：
@@ -103,8 +119,8 @@ def _format_case(question: str, answer: str, utterance: str) -> str:
     return "\n".join(parts)
 
 
-def _classify_followup(question: str, answer: str, utterance: str) -> str:
-    """Confirm candidate follow-ups/corrections with local qwen3:1.7b using turn context."""
+def _classify_followup(question: str, answer: str, utterance: str) -> str | None:
+    """Keep an invalid response distinct from a valid '0' (ignore) for warmup."""
     messages = [{"role": "system", "content": _FOLLOWUP_PROMPT}]
     for eq, ea, eu, label in _FOLLOWUP_EXAMPLES:
         messages.extend([
@@ -120,15 +136,30 @@ def _classify_followup(question: str, answer: str, utterance: str) -> str:
         "stream": False,
         "options": {"temperature": 0, "num_predict": 5, "num_ctx": 2048},
     }, timeout=5)
-    if result.get("done") is not True:
-        return "ignore"
-    return _CLASS_LABELS.get(result["message"]["content"].strip(), "ignore")
+    if not isinstance(result, dict) or result.get("done") is not True:
+        return None
+    message = result.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return _CLASS_LABELS.get(content.strip()) if isinstance(content, str) else None
+
+
+def warm_followup_models(cancelled: Callable[[], bool]) -> bool:
+    """Prime both runners with synthetic text, including the fixed chat prefix."""
+    prepare_followup_weights()
+    if cancelled():
+        return False
+    question, answer, utterance = "一加一等于几？", "二。", "那再加一呢？"
+    # Cached classifier weights outlive Ollama's idle timeout.
+    _embed([utterance, question, answer])
+    if cancelled():
+        return False
+    return _classify_followup(question, answer, utterance) is not None
 
 
 def judge_followup(question: str, answer: str, utterance: str) -> str:
     if not question or not utterance or len(utterance) > 160:
         return "ignore"
-    weights = _weights()
+    weights = prepare_followup_weights()
     spoken, *context = _embed([utterance, question[:240]] + ([answer[-320:]] if answer else []))
     topic = max(spoken @ part for part in context)
     continuation, follow, correction, aside = spoken @ weights
@@ -152,7 +183,7 @@ def judge_followup(question: str, answer: str, utterance: str) -> str:
 
     # Stage 2: contextual confirmation with local qwen3:1.7b prevents unrelated
     # remarks from hijacking the turn just because their embedding looks active.
-    verdict = _classify_followup(question, answer, utterance)
+    verdict = _classify_followup(question, answer, utterance) or "ignore"
     if verdict == "correct" and not maybe_correct and correction < 0.15:
         return "follow" if maybe_follow else "ignore"
     return verdict

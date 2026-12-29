@@ -31,7 +31,7 @@ from pypinyin import Style, lazy_pinyin
 
 from .alarm_audio import AlarmPlayback, RING_LEVELS
 from .family_notes import FamilyNotes
-from .followup import judge_followup
+from .followup import judge_followup, prepare_followup_weights, warm_followup_models
 from .home_delivery import play_next_room_relay
 from .home_store import HouseholdStore
 from .home_voice_bridge import HomeVoiceBridge, VoiceReply, VoiceTurnStream
@@ -46,6 +46,8 @@ from .wake_turn import DEFAULT_WAKE_NAMES, WakeRequest, WakeTurn
 from .wifi_voice import log_turn_error, play_cue, report_playback_error
 
 FOLLOWUP_SECONDS = 12.0
+# Refresh only on demand, shortly before Ollama's default five-minute eviction.
+FOLLOWUP_WARM_SECONDS = 240.0
 REPLAY_SECONDS = 180.0
 LOCAL_TRANSITION_DELAY = 1.5
 _STOP_WORDS = frozenset({
@@ -177,6 +179,7 @@ class StandardVoiceWake:
         on_ambient: Callable[..., Any] | None = None,
         suspended: Callable[[], bool] = lambda: False,
         judge: Callable[[str, str, str], str] = judge_followup,
+        prewarm_followups: bool = False,
     ):
         self.player = player
         self.gate = gate
@@ -216,6 +219,10 @@ class StandardVoiceWake:
         self._tail_cancel: threading.Event | None = None
         self.checks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wake-followup")
         self._checking: Future | None = None
+        self._preheater = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="followup-warmup")
+                           if prewarm_followups else None)
+        self._warming: Future | None = None
+        self._warm_until = 0.0
 
         self.history: deque[dict] = deque(maxlen=20)
         self.output: deque[list[float]] = deque(maxlen=16)
@@ -271,6 +278,8 @@ class StandardVoiceWake:
             self.reset("服务已停止")
             self.lock.notify_all()
         self.worker.join(timeout=15)
+        if self._preheater is not None:
+            self._preheater.shutdown(wait=False, cancel_futures=True)
         self.checks.shutdown(wait=True, cancel_futures=True)
         self.identity.shutdown(wait=True, cancel_futures=True)
         self._alarm_speech.shutdown(wait=False, cancel_futures=True)
@@ -716,6 +725,54 @@ class StandardVoiceWake:
         self.last_final_reply = None
         self._enqueue_local(job, speaker, reply, question=words)
         return True
+
+    def _schedule_followup_warmup_locked(self, item: _VoiceTurn | None = None) -> None:
+        if self._preheater is None or time.monotonic() < self._warm_until:
+            return
+        # Keep at most one pending job. A full warmup also prepares the weights.
+        if self._warming is not None:
+            self._warming.cancel()
+        startup = item is None
+        stop = self.cancel_start
+        cancelled = item.request.cancelled if item else stop
+        epoch = item.epoch if item else stop
+
+        def skip() -> bool:
+            with self.lock:
+                return (stop.is_set() or cancelled.is_set() or epoch.is_set()
+                        or not self.names or self.suspended() or time.monotonic() < self._warm_until
+                        or (self._checking is not None and not self._checking.done()))
+
+        def run() -> None:
+            phase = "weights" if startup else "models"
+            start = time.monotonic()
+            # A cold Metal runner can finish loading just as the socket times
+            # out. Retry once in the background, keeping live deadlines intact.
+            for attempt in (1, 2):
+                try:
+                    if skip():
+                        return
+                    if startup:
+                        prepare_followup_weights()
+                    elif warm_followup_models(skip):
+                        with self.lock:
+                            self._warm_until = time.monotonic() + FOLLOWUP_WARM_SECONDS
+                    else:
+                        return
+                except TimeoutError:
+                    if attempt == 1:
+                        continue
+                    log_turn_error("followup_warmup", "timeout")
+                    return
+                except Exception:
+                    log_turn_error("followup_warmup", "unavailable")
+                    return
+                elapsed = round((time.monotonic() - start) * 1000)
+                print(f"[wake] stage=followup_warmup phase={phase} result=ready "
+                      f"attempt={attempt} ms={elapsed}", flush=True)
+                return
+
+        self._warming = self._preheater.submit(run)
 
     def _check_followup(self, item: _VoiceTurn, answer: str, candidate: _Candidate) -> None:
         # Never block the ASR worker or hold the playback lock during inference.
@@ -1246,6 +1303,7 @@ class StandardVoiceWake:
                     stream.close()
                     return
                 item.stream = stream
+                self._schedule_followup_warmup_locked(item)
             answer = self._wait_for_answer(item, stream, start)
             item.qa_ms = round(((answer.received_at if answer else time.monotonic()) - start) * 1000)
 
@@ -1306,6 +1364,7 @@ class StandardVoiceWake:
                         continue
                     self.prepared = True
                     self.failed = False
+                    self._schedule_followup_warmup_locked()
                 while not token.is_set():
                     item = None
                     announcement = None
