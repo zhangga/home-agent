@@ -76,7 +76,97 @@ test('auto-capture • toggle syncs between home, speech, and #auto-capture pane
   await expect(row).toContainText('已关闭')
 })
 
-test('auto-capture • plan-A guardrails: pending overwrite, silent schedule reminder, revert, and clear', async ({ page }) => {
+for (const scope of ['today', 'all']) {
+  test(`撤回部分失败时保留重试入口，刷新后只显示 OpenViking 当前内容（${scope}）`, async ({ page }) => {
+    const control = page.getByRole('region', { name: '免唤醒自动收录控制' })
+    const history = page.getByRole('region', { name: '最近自动收录记录' })
+    const record = {
+      id: 'ac_note', kind: 'soft_memory', status: 'applied',
+      title: '周末喜好', summary: '周日喜欢去看展', created_at: '2026-12-28T00:10:00+08:00',
+    }
+    let enabled = true
+    let failed = false
+    await page.route('**/api/auto-capture', route => route.fulfill({ json: {
+      enabled, config: liveConfig, records: [record], activeAppliedCount: 1, todayAppliedCount: 1, pendingCount: 0,
+    } }))
+    await page.route('**/api/auto-capture/clear', route => {
+      expect(route.request().postDataJSON()).toEqual({ scope, disable: scope === 'today' })
+      enabled = scope !== 'today'
+      record.title = '家庭记忆暂时无法读取'
+      record.summary = ''
+      return route.fulfill({ json: { scope, enabled, reverted: 1, dismissed: 0, ov_failed: 1 } })
+    })
+    await page.route('**/api/auto-capture/records/ac_note/revert', route => {
+      if (!failed) {
+        failed = true
+        return route.fulfill({ status: 503, json: { error: '撤销失败，请稍后重试。' } })
+      }
+      record.status = 'reverted'
+      record.title = ''
+      record.summary = ''
+      return route.fulfill({ json: { ...record, ov_deleted: true } })
+    })
+    await page.clock.install()
+    await page.goto('/#auto-capture')
+    await expect(history).toContainText('周日喜欢去看展')
+    const bulk = page.getByRole('button', { name: scope === 'today' ? '关闭并撤回今日' : '撤回全部历史自动收录' })
+    await bulk.click()
+    await expect(history).toContainText('家庭记忆暂时无法读取')
+    await expect(history).not.toContainText('周日喜欢去看展')
+    await expect(control.getByRole('status')).toContainText('已撤回 1 条记录')
+    await expect(control.getByRole('alert')).toContainText('还有 1 条家庭记忆未能从 OpenViking 撤回')
+    await expect(bulk).toBeEnabled()
+    const retry = history.getByRole('button', { name: '撤销' })
+    await retry.click()
+    await expect(control.getByRole('alert')).toContainText('撤销失败')
+    record.title = '最新偏好'
+    record.summary = '周日喜欢去公园'
+    await page.clock.fastForward(5100)
+    await expect(history).toContainText('周日喜欢去公园')
+    await expect(control.getByRole('alert')).toContainText('撤销失败')
+    await retry.click()
+    await expect(history).toContainText('已撤销')
+    await expect(control.getByRole('alert')).toHaveCount(0)
+    await expect(page.locator('body')).not.toContainText('最新偏好')
+    await expect(retry).toHaveCount(0)
+  })
+}
+
+test('未核实的家庭记忆隐藏正文，关闭自动收录后仍能批量和单条重试撤回', async ({ page }) => {
+  const record = {
+    id: 'ac_uncertain', kind: 'soft_memory', status: 'unconfirmed',
+    title: '隐藏标题', summary: '隐藏摘要', reason: '隐藏依据', speaker: '隐藏姓名',
+    created_at: '2026-12-28T00:10:00+08:00',
+  }
+  await page.route('**/api/auto-capture', route => route.fulfill({ json: {
+    enabled: false, config: liveConfig, records: [record], activeAppliedCount: 0, todayAppliedCount: 0, pendingCount: 0,
+  } }))
+  await page.route('**/api/auto-capture/clear', route => {
+    expect(route.request().postDataJSON()).toEqual({ scope: 'all', disable: false })
+    return route.fulfill({ json: { enabled: false, reverted: 0, dismissed: 0, ov_failed: 1 } })
+  })
+  await page.route('**/api/auto-capture/records/ac_uncertain/revert', route => {
+    record.status = 'reverted'
+    return route.fulfill({ json: { ...record, ov_deleted: true } })
+  })
+  await page.goto('/#auto-capture')
+  const control = page.getByRole('region', { name: '免唤醒自动收录控制' })
+  const history = page.getByRole('region', { name: '最近自动收录记录' })
+  await expect(history).toContainText('收录未确认')
+  await expect(history).not.toContainText('隐藏')
+  await expect(control).toContainText('今日已收录 0 条')
+  await expect(page.getByRole('button', { name: /采纳|忽略/ })).toHaveCount(0)
+  await expect(control.getByRole('button', { name: '关闭并撤回今日' })).toBeEnabled()
+  const bulk = history.getByRole('button', { name: '撤回全部历史自动收录' })
+  await bulk.click()
+  await expect(control.getByRole('alert')).toContainText('还有 1 条家庭记忆未能从 OpenViking 撤回')
+  await history.getByRole('button', { name: '重试撤回' }).click()
+  await expect(history).toContainText('已撤销')
+  await expect(history).not.toContainText('隐藏')
+  await expect(bulk).toHaveCount(0)
+})
+
+test('auto-capture • pending overwrite, silent schedule reminder, revert, and clear', async ({ page }) => {
   let household: HouseholdSnapshot = {
     state: {
       guest_mode: false,
@@ -271,7 +361,8 @@ test('auto-capture • plan-A guardrails: pending overwrite, silent schedule rem
 
   // Revert soft memory
   await history.locator('.hh-row').filter({ hasText: '小米对芒果过敏' }).getByRole('button', { name: '撤销' }).click()
-  await expect(history.locator('.hh-row').filter({ hasText: '小米对芒果过敏' })).toContainText('已撤销')
+  await expect(history.locator('.hh-row').filter({ hasText: '家庭记忆' })).toContainText('已撤销')
+  await expect(page.locator('body')).not.toContainText('芒果')
 
   // Responsive layout check across widths
   for (const width of [1440, 768, 390, 320]) {

@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from home_agent.admin_web import create_app, start_admin
+from home_agent.admin_web import create_app, phone_app, start_admin
 
 
 ORIGIN = "http://127.0.0.1:8765"
@@ -178,6 +178,91 @@ class AdminWebTests(unittest.TestCase):
             config.write_text("{", encoding="utf-8")
             unknown = client.get("/api/wake").json()["agent"]
             self.assertEqual((unknown["runtime"], unknown["model"], unknown["runtimeSource"]), ("", "", "unknown"))
+
+    @patch("home_agent.admin_web.FamilyNotes")
+    def test_shared_notes_use_family_openviking_only_on_request(self, family_notes):
+        from home_agent.home_store import HouseholdStore
+
+        root = self.dist.parent
+        app = create_app(self.runtime, store=HouseholdStore(root / "household.db"), ovsa_dir=root)
+        client = self.enterContext(TestClient(app, base_url=ORIGIN))
+        with patch("home_agent.admin_web.fetch_weather_forecast", return_value=None):
+            self.assertNotIn("notes", client.get("/api/household").json())
+        family_notes.assert_not_called()
+        notes = family_notes.return_value
+        first = {"id": "a" * 32, "revision": "e" * 64, "title": "听写", "content": "葡萄"}
+        second = {"id": "b" * 32, "revision": "f" * 64, "title": "数学", "content": "葡萄分组"}
+        notes.find.side_effect = [[first, second], [second], ValueError("资料类别无效")]
+        path = "/api/household/notes"
+        page = client.get(path, params={"category": "study", "query": "葡萄", "limit": 1})
+        self.assertEqual(page.headers["cache-control"], "no-store")
+        self.assertEqual(page.json(), {"notes": [first], "has_more": True})
+        family_notes.assert_called_once_with(ovsa_dir=root)
+        notes.find.assert_called_once_with(category="study", query="葡萄", limit=2, offset=0)
+        page = client.get(path, params={"category": "", "offset": 1, "limit": 50})
+        self.assertEqual(page.json(), {"notes": [second], "has_more": False})
+        notes.find.assert_called_with(category=None, query=None, limit=51, offset=1)
+        for bad in ({"category": "other"}, {"limit": 0}, {"limit": 51}, {"offset": -1}):
+            self.assertEqual(client.get(path, params=bad).status_code, 400)
+        target = f"{path}/{first['id']}"
+        self.assertEqual(client.delete(target).status_code, 403)
+        self.assertEqual(client.get(path, headers={"Origin": "null"}).status_code, 403)
+        self.assertEqual(client.delete(target, headers={"Origin": ORIGIN}).status_code, 400)
+        notes.delete.assert_not_called()
+        notes.delete.return_value = True
+        response = client.delete(target, params={"revision": first["revision"]}, headers={"Origin": ORIGIN})
+        self.assertEqual(response.json(), {"deleted": True})
+        notes.delete.assert_called_once_with(first["id"], revision=first["revision"])
+
+    def test_shared_note_changed_since_confirmation_requires_a_fresh_review(self):
+        from family_ov_fixture import FamilyOV
+
+        root = self.dist.parent
+        ov = FamilyOV(self, root)
+        app = create_app(self.runtime, ovsa_dir=root)
+        client = self.enterContext(TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}))
+        original = {"category": "dictation", "title": "听写", "content": "苹果"}
+        ov.notes.save([original], added_by="小舟", source="weixin")
+        path = "/api/household/notes"
+        shown = client.get(path).json()["notes"][0]
+        target = f"{path}/{shown['id']}"
+        change = dict(original, id=shown["id"], revision=shown["revision"], content="橘子")
+        ov.notes.save([change], added_by="小舟", source="weixin")
+
+        self.assertEqual(client.delete(target, params={"revision": "invalid"}).status_code, 400)
+        stale = client.delete(target, params={"revision": shown["revision"]})
+        self.assertEqual(stale.status_code, 409)
+        self.assertIn("刷新", stale.json()["error"])
+        updated = client.get(path).json()["notes"][0]
+        self.assertEqual(updated["content"], "橘子")
+        removed = client.delete(target, params={"revision": updated["revision"]})
+        self.assertEqual(removed.json(), {"deleted": True})
+        self.assertEqual(client.get(path).json()["notes"], [])
+
+    @patch("home_agent.admin_web.FamilyNotes")
+    def test_shared_notes_openviking_failure_is_not_an_empty_page(self, family_notes):
+        family_notes.side_effect = RuntimeError("private")
+        path = "/api/household/notes"
+        root = self.dist.parent
+        with patch.dict("os.environ", HOME_AGENT_OVSA_DIR=str(root)):
+            client = self.enterContext(TestClient(create_app(self.runtime), base_url=ORIGIN))
+        target = path + "/" + "a" * 32
+        delete = client.delete(target, params={"revision": "e" * 64}, headers={"Origin": ORIGIN})
+        for response in (client.get(path), delete):
+            self.assertEqual(response.status_code, 503)
+            self.assertIn("OpenViking", response.json()["error"])
+            self.assertNotIn("private", response.text)
+        family_notes.assert_called_with(ovsa_dir=root)
+
+    def test_phone_listener_has_no_notes_routes(self):
+        session = Mock()
+        session.network.address = "192.168.36.23"
+        session.network.allows.return_value = True
+        session.closed.is_set.return_value = False
+        origin = f"https://{session.network.address}:8766"
+        with TestClient(phone_app(session, 8766), base_url=origin, headers={"Origin": origin}) as phone:
+            self.assertEqual(phone.get("/api/household/notes").status_code, 404)
+            self.assertEqual(phone.delete("/api/household/notes/" + "a" * 32).status_code, 404)
 
     def test_household_api_crud_and_guest_mode(self):
         from home_agent.home_store import HouseholdStore
