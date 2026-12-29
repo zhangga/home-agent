@@ -14,7 +14,8 @@ import numpy as np
 
 from home_agent.admin_web import create_app, phone_app
 from home_agent.kokoro_worker import _normalize, _phrases
-from home_agent.room_speech import LOCAL_TRANSITIONS, RoomSpeech, SAMPLE, VOICES, WAKE_ACKNOWLEDGEMENT
+from home_agent.room_speech import LOCAL_TRANSITIONS, RoomSpeech, SAMPLE, VOICES, WAKE_ACKNOWLEDGEMENT, notice_chime
+from home_agent.stream_tts import clean_for_speech, normalize_for_speech, split_sentences
 from home_agent.usb_voice import USBVoiceError, UnsupportedSpeech, _speed_to_av_rate
 from home_agent.wifi_voice import ResidentPlayer
 
@@ -36,6 +37,46 @@ def frame():
 
 
 class RoomSpeechTests(unittest.TestCase):
+    def test_notice_chime_has_soft_edges_two_strikes_and_the_device_rate(self):
+        for rate in (16000, 44100, 48000):
+            clip = notice_chime(rate)
+            self.assertEqual(clip.dtype, np.float32)
+            self.assertEqual(len(clip), round(.35 * rate))
+            self.assertEqual((clip[0], clip[-1]), (0, 0))
+            self.assertLess(np.abs(clip).max(), .12)
+            for start in (0, .14):
+                self.assertGreater(np.abs(clip[round(start * rate):round((start + .04) * rate)]).max(), .06)
+
+    def test_chinese_speech_normalization_preserves_unrelated_numbers_and_unrecognized_forms(self):
+        pairs = (
+            ("2026-12-29 07:40，08:00 出发。", "2026年12月29日 7点40分，8点整 出发。"),
+            ("时间：09:30，气温 -3℃，湿度63%，路程18km。", "时间：9点30分，气温 零下3度，湿度百分之63，路程18公里。"),
+            ("温度−2.5°C，风速12.3 km/h。", "温度零下2.5度，风速12.3公里每小时。"),
+            ("早上07:40–08:15，气温3-5℃。", "早上7点40分到8点15分，气温3到5度。"),
+            ("-5℃ ~ -1℃，-3.5到2°C。", "零下5到零下1度，零下3.5到2度。"),
+            ("用 App 连 Wi-Fi，取件码是 0158，验证码：123456。", "用 应用 连 无线网络，取件码是 零、一、五、八，验证码：一、二、三、四、五、六。"),
+            ("东门取件码 A-03-0012，取件码 00123456。", "东门取件码 A，零、三，零、零、一、二，取件码 零、零、一、二、三、四、五、六。"),
+            ("自提码 2027-01-06，截止 2027-01-06。", "自提码 二、零、二、七，零、一，零、六，截止 2027年1月6日。"),
+            ("2026年有1234件，Apple，验证码1234567，2026-02-30，25:99。", None),
+        )
+        for raw, spoken in pairs:
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_for_speech(raw), spoken or raw)
+                self.assertEqual(clean_for_speech(clean_for_speech(raw)), spoken or raw)
+        self.assertEqual(clean_for_speech("**-3~5℃**，降雨概率 62.5％"), "零下3到5度，降雨概率 百分之62.5")
+        self.assertEqual("".join(split_sentences("取件码 0123。" * 80)), "取件码 零、一、二、三。" * 80)
+
+    def test_kokoro_system_and_preview_read_the_same_normalized_words(self):
+        raw = "今天温度-3℃，降雨概率63%。"
+        spoken = "今天温度零下3度，降雨概率百分之63。"
+        self.tts.synthesize(raw, 16000, lambda: False)
+        self.assertEqual(self.renderer.render.call_args.args[0]["text"], spoken)
+        self.tts.settings(dict(engine="system", voice=SYS_VOICES[0]["id"], speed=1.0))
+        self.fallback.return_value = np.ones(320, dtype=np.float32)
+        self.tts.synthesize(raw, 16000, lambda: False)
+        self.tts.preview_text(raw)
+        self.assertEqual([c.args[0] for c in self.fallback.call_args_list], [spoken, spoken])
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = self.root / ".local" / "tts.json"

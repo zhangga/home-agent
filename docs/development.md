@@ -30,7 +30,7 @@
 ```bash
 PYTHONPATH=src:tests python3 -B -S -m unittest \
   test_family_notes_mcp test_family_notes_concurrency test_migrate_family_notes \
-  test_auto_capture_memory test_home_mcp_setup test_weixin_review
+  test_auto_capture_memory test_home_mcp_setup test_weixin_review test_household_intake
 ```
 
 [GitHub Actions](../.github/workflows/memory.yml) 在推送和拉取请求时运行这一组。测试覆盖微信和客厅共享、更正与撤回、常规操作不访问旧 SQLite 表、通知与日程分离、服务故障与身份不符、自动收录不复制正文、撤回失败后重试。新增记忆入口时要补上相同的行为测试。

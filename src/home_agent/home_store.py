@@ -26,6 +26,17 @@ from .school_notice import (
 from .weather import DEFAULT_CITY, DayWeather, WeatherForecast, parse_wind_kmh
 
 DEFAULT_DB_PATH = Path.home() / ".home-agent" / "household.db"
+DEFAULT_OUTPUT_VOLUME = 0.85
+_OUTPUT_DEFAULTS = {
+    "output_volume": str(DEFAULT_OUTPUT_VOLUME),
+    "night_whisper_enabled": "1",
+    "night_whisper_start": "21:00",
+    "night_whisper_end": "07:30",
+    "night_whisper_scale": "0.55",
+    "notice_chime_enabled": "1",
+    "alarm_volume": str(DEFAULT_OUTPUT_VOLUME),
+    "alarm_gradual": "1",
+}
 
 VALID_ROLES = frozenset({"parent", "adult", "child"})
 VALID_SCHEDULE_KINDS = frozenset({"event", "reminder", "todo"})
@@ -71,6 +82,28 @@ CREATE TABLE IF NOT EXISTS item_locations (
     updated_by TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS medicine_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id INTEGER NOT NULL REFERENCES item_locations(id) ON DELETE CASCADE,
+    specification TEXT NOT NULL DEFAULT '',
+    expires_on TEXT NOT NULL DEFAULT '',
+    UNIQUE(item_id, specification, expires_on)
+);
+
+CREATE TABLE IF NOT EXISTS household_pickups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    station TEXT NOT NULL,
+    station_key TEXT NOT NULL,
+    code TEXT NOT NULL,
+    deadline TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(station_key, code)
+);
+CREATE TABLE IF NOT EXISTS collected_pickups (
+    fingerprint TEXT PRIMARY KEY,
+    collected_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS schedules (
@@ -138,6 +171,52 @@ CREATE TABLE IF NOT EXISTS household_state (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS local_timers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('timer', 'alarm')),
+    label TEXT NOT NULL DEFAULT '',
+    fire_at REAL NOT NULL,
+    duration_s INTEGER NOT NULL
+);
+
+-- The scheduler moves a due job here before handing it to the speaker.
+-- No label, spoken text, or personal data survives in a playback receipt.
+CREATE TABLE IF NOT EXISTS ring_receipts (
+    timer_id INTEGER NOT NULL,
+    fire_at REAL NOT NULL,
+    kind TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    result TEXT NOT NULL DEFAULT 'pending',
+    PRIMARY KEY(timer_id, fire_at)
+);
+
+CREATE TABLE IF NOT EXISTS health_target (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    instance_id TEXT NOT NULL,
+    binding TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS revoke_health_target
+AFTER UPDATE OF instance_id, role ON members
+WHEN OLD.instance_id IS NOT NEW.instance_id OR NEW.role NOT IN ('parent', 'adult')
+BEGIN
+    DELETE FROM health_target WHERE member_id = OLD.id;
+END;
+
+CREATE TABLE IF NOT EXISTS health_incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    faults TEXT NOT NULL,
+    repaired_at REAL,
+    recovered_at REAL,
+    binding TEXT,
+    alerted_at REAL,
+    alert TEXT,
+    recovery TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_health_active ON health_incidents((1)) WHERE recovered_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS course_entries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -391,6 +470,7 @@ class HouseholdStore:
             )
             now = format_iso(local_now())
             defaults = {
+                **_OUTPUT_DEFAULTS,
                 "guest_mode": "0",
                 "quiet_hours_start": "22:00",
                 "quiet_hours_end": "07:00",
@@ -432,7 +512,9 @@ class HouseholdStore:
     # ------------------------------------------------------------------
     def get_state(self) -> dict[str, Any]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT key, value FROM household_state").fetchall()
+            rows = conn.execute(
+                "SELECT key, value FROM household_state WHERE key IN ('guest_mode','quiet_hours_start','quiet_hours_end')"
+            ).fetchall()
         raw = {row["key"]: row["value"] for row in rows}
         now = local_now()
         start = raw.get("quiet_hours_start", "22:00")
@@ -446,7 +528,8 @@ class HouseholdStore:
         }
 
     def set_state_value(self, key: str, value: str) -> None:
-        now = format_iso(local_now())
+        # Even a quick on/off transition must invalidate pre-guest playback.
+        now = local_now().isoformat(timespec="microseconds")
         with self._connect() as conn:
             conn.execute(
                 """
@@ -459,6 +542,87 @@ class HouseholdStore:
     def set_guest_mode(self, enabled: bool) -> dict[str, Any]:
         self.set_state_value("guest_mode", "1" if enabled else "0")
         return self.get_state()
+
+    def replay_scope(self) -> tuple[str, int, int, int] | None:
+        """Only non-content metadata, including withdrawals made by another process."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT updated_at, (SELECT count(*) FROM auto_capture_records WHERE status='reverted'),
+                          (SELECT count(*) FROM household_pickups),
+                          coalesce((SELECT max(id) FROM household_pickups),0)
+                   FROM household_state WHERE key='guest_mode' AND value='0'"""
+            ).fetchone()
+        # AUTOINCREMENT distinguishes a new parcel even when the count is unchanged.
+        return tuple(row) if row else None
+
+    @staticmethod
+    def _output_settings(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
+        keys = ",".join("?" for _ in _OUTPUT_DEFAULTS)
+        rows = conn.execute(f"SELECT key,value FROM household_state WHERE key IN ({keys})", tuple(_OUTPUT_DEFAULTS))
+        values = {**_OUTPUT_DEFAULTS, **dict(rows)}
+        volume = float(values["output_volume"])
+        scale = float(values["night_whisper_scale"])
+        enabled = values["night_whisper_enabled"] == "1"
+        start, end = values["night_whisper_start"], values["night_whisper_end"]
+        active = enabled and is_in_quiet_hours(now, start, end)
+        return {
+            "output_volume": volume,
+            "night_whisper_enabled": enabled,
+            "night_whisper_start": start,
+            "night_whisper_end": end,
+            "night_whisper_scale": scale,
+            "notice_chime_enabled": values["notice_chime_enabled"] == "1",
+            "alarm_volume": float(values["alarm_volume"]),
+            "alarm_gradual": values["alarm_gradual"] == "1",
+            "night_whisper_active": active,
+            "effective_volume": round(volume * scale, 4) if active else volume,
+        }
+
+    def get_output_settings(self, *, now: datetime | None = None) -> dict[str, Any]:
+        with self._connect() as conn:
+            return self._output_settings(conn, now or local_now())
+
+    def output_gain(self) -> float:
+        """Read once per clip, outside the audio callback and UDP send loop."""
+        try:
+            return self.get_output_settings()["effective_volume"]
+        except (sqlite3.Error, ValueError, OSError):
+            # Keep local speech available without a sudden jump to full volume.
+            return 0.1
+
+    def update_output_settings(self, changes: dict, *, step: int = 0, alarm: bool = False) -> dict[str, Any]:
+        """Patch only the requested controls. Serialize relative voice steps with slider writes."""
+        if (not isinstance(changes, dict) or changes.keys() - _OUTPUT_DEFAULTS.keys()
+                or (not changes and not step) or (step and changes) or step not in (-1, 0, 1)):
+            raise ValueError("请提供有效的音量或提示音设置。")
+        updates = {}
+        for key, value in changes.items():
+            if key.endswith("_enabled") or key == "alarm_gradual":
+                if type(value) is not bool:
+                    raise ValueError("请提供有效的开关状态。")
+                updates[key] = "1" if value else "0"
+            elif key in ("night_whisper_start", "night_whisper_end"):
+                updates[key] = self._validate_hhmm(value)
+            else:
+                if type(value) not in (float, int) or not 0.2 <= value <= 1 or round(value, 2) != value:
+                    raise ValueError("音量和轻声比例需在 20% 到 100% 之间，按整数百分比设置。")
+                updates[key] = str(value)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = local_now()
+            if step:
+                target = "alarm_volume" if alarm else "output_volume"
+                current = self._output_settings(conn, now)[target]
+                updates[target] = str(max(0.2, min(1.0, round(current + step * 0.1, 2))))
+            conn.executemany(
+                """INSERT INTO household_state(key,value,updated_at) VALUES (?,?,?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                [(key, value, format_iso(now)) for key, value in updates.items()],
+            )
+            result = self._output_settings(conn, now)
+            if result["night_whisper_start"] == result["night_whisper_end"]:
+                raise ValueError("轻声开始和结束时间不能相同。")
+            return result
 
     # ------------------------------------------------------------------
     # 1. Family Members
@@ -588,9 +752,8 @@ class HouseholdStore:
         if not clean_loc:
             raise ValueError("location 不能为空")
         key = _normalize_key(clean_name)
-        now = format_iso(local_now())
-
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             # Also check if an existing item lists this name in its aliases
             existing = conn.execute("SELECT * FROM item_locations WHERE item_key = ?", (key,)).fetchone()
             if existing is None:
@@ -600,44 +763,28 @@ class HouseholdStore:
                         existing = row
                         break
 
-            if existing is not None:
-                merged_aliases = _clean_aliases(json.loads(existing["aliases_json"] or "[]") + (aliases or []))
-                conn.execute(
-                    """
-                    UPDATE item_locations
-                    SET location = ?, aliases_json = ?, note = ?, updated_by = ?, source = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        clean_loc,
-                        json.dumps(merged_aliases, ensure_ascii=False),
-                        note.strip(),
-                        updated_by.strip(),
-                        source.strip(),
-                        now,
-                        existing["id"],
-                    ),
-                )
-                row = conn.execute("SELECT * FROM item_locations WHERE id = ?", (existing["id"],)).fetchone()
-            else:
-                clean_aliases = _clean_aliases(aliases)
-                conn.execute(
-                    """
-                    INSERT INTO item_locations(item_key, item_name, aliases_json, location, note, updated_by, source, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        key,
-                        clean_name,
-                        json.dumps(clean_aliases, ensure_ascii=False),
-                        clean_loc,
-                        note.strip(),
-                        updated_by.strip(),
-                        source.strip(),
-                        now,
-                    ),
-                )
-                row = conn.execute("SELECT * FROM item_locations WHERE item_key = ?", (key,)).fetchone()
+            return self.write_location(conn, existing, clean_name, clean_loc, aliases or [], note.strip(),
+                                       updated_by.strip(), source.strip())
+
+    def write_location(self, conn, existing, name, location, aliases, note, updated_by, source):
+        """Share the current transaction with a reviewed batch. None preserves an existing note."""
+        previous = json.loads(existing["aliases_json"]) if existing else []
+        merged = json.dumps(_clean_aliases(previous + aliases), ensure_ascii=False)
+        now = format_iso(local_now())
+        if existing:
+            item_id = existing["id"]
+            conn.execute(
+                """UPDATE item_locations SET location=?, aliases_json=?, note=coalesce(?,note),
+                   updated_by=?, source=?, updated_at=? WHERE id=?""",
+                (location, merged, note, updated_by, source, now, item_id),
+            )
+        else:
+            item_id = conn.execute(
+                """INSERT INTO item_locations(item_key,item_name,aliases_json,location,note,updated_by,source,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (_normalize_key(name), name, merged, location, note or "", updated_by, source, now),
+            ).lastrowid
+        row = conn.execute("SELECT * FROM item_locations WHERE id=?", (item_id,)).fetchone()
         return self._row_to_item(row)
 
     def find_item_locations(self, query: str | None = None) -> list[dict[str, Any]]:

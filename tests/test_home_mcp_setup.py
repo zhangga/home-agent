@@ -252,6 +252,14 @@ class HomeMcpSetupTest(unittest.TestCase):
                     mount_instance(**options)
                     self.assertEqual(rules.read_text(), updated)
 
+    def test_household_rules_cover_ordinal_review_and_private_codes(self):
+        for rules in (MEMBER_RULE_MD, MIKE_RULE_MD):
+            for term in ("record_household_batch", "omit=[2]", "previous_location", "manage_pickups",
+                         "manage_medicine_batches", "include_codes=true", "pickup_ids", "bring、wear、payment"):
+                self.assertIn(term, rules)
+        self.assertIn("微信照片与转发", MEMBER_RULE_MD)
+        self.assertNotIn("微信照片与转发", MIKE_RULE_MD)
+
     def test_weather_rules_distinguish_current_and_maximum_wind(self):
         voice = (Path(__file__).resolve().parents[1] / "docs/home-voice-prompt.md").read_text()
         for rules in (MEMBER_RULE_MD, MIKE_RULE_MD, voice):

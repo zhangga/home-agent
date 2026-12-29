@@ -49,6 +49,17 @@ class RuntimeTests(unittest.TestCase):
             voice_factory=lambda channel: VoiceSession(channel, path=self.profile, engine=self.encoder),
         )
 
+    def test_manual_announcement_only_reports_success_if_accepted(self):
+        resident = self.rt.resident = Mock(enabled=True)
+        resident.player.ready = True
+        resident.player.mode = "array"
+        resident.enqueue_announcement.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "未加入播报队列"):
+            self.rt.speak_test_announcement("模拟晨报")
+        resident.enqueue_announcement.assert_called_once_with("模拟晨报", ignore_quiet_hours=True)
+        resident.enqueue_announcement.return_value = True
+        self.assertTrue(self.rt.speak_test_announcement("模拟晨报")["ok"])
+
     def observe(self):
         self.clock.return_value += 0.05
         return self.rt.observe(self.frame, self.stats)

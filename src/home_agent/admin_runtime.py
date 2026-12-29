@@ -13,8 +13,10 @@ import numpy as np
 
 from . import qa_settings, speaker_models
 from .capture_stats import CaptureStats
+from .health_watch import HealthWatch
 from .local_audio import AudioRouter
 from .model_manager import ModelManager
+from .ovsa_status import DEFAULT_OVSA_DIR, admin_agents, connector_ready
 from .room_speech import RoomSpeech
 from .speakers import SpeakerGate
 from .speech_stream import UtteranceJob
@@ -55,6 +57,8 @@ class AdminRuntime:
         self.paused = paused_path.exists()
         self.epoch = Epoch()
         self.resident = None
+        self.health: HealthWatch | None = None
+        self.asr_heartbeat = time.monotonic()
         self.lock = threading.RLock()
         self.started = time.monotonic()
         self.ov_connected = ov_connected
@@ -112,6 +116,46 @@ class AdminRuntime:
     def attach_audio(self, audio: AudioRouter):
         with self.lock:
             self.audio = audio
+
+    def start_health(self, worker_alive, restart_worker, *, ovsa_dir=DEFAULT_OVSA_DIR):
+        resident = self.resident
+
+        def enabled():
+            return resident.enabled and not resident.stopping and not self._wake_suspended()
+
+        def probe():
+            # Don't hold the runtime lock during I/O. The audio callback needs
+            # it every frame. Only check the active input and output.
+            return {
+                "microphone": self._connected(),
+                "speaker": bool(resident.player.ready),
+                "asr": worker_alive() and time.monotonic() - self.asr_heartbeat < 120,
+                "wake": resident.worker.is_alive() and resident.prepared and not resident.failed,
+                "bridge": resident.bridge.probe(),
+                "mike": connector_ready(admin_agents(ovsa_dir).get("homeagent", {}), "home-voice"),
+            }
+
+        def repair(faults):
+            if not enabled():
+                return False
+            repaired = False
+            if "asr" in faults and not worker_alive():
+                repaired |= restart_worker()
+            if "wake" in faults:
+                repaired |= resident.recover_worker()
+            if "bridge" in faults:
+                repaired |= resident.bridge.recover()
+            if "microphone" in faults and not self._connected() and self.audio.input_mux:
+                repaired |= self.audio.input_mux.recover()
+            # The array accepts fresh UDP heartbeats without changing devices.
+            # SuperAgent's PM2 supervisor owns daemon restarts, including backoff.
+            return repaired
+
+        self.health = HealthWatch(resident.store, probe, repair=repair, enabled=enabled,
+                                  room=resident.announce_missed, ovsa_dir=ovsa_dir)
+        resident.health_check = self.health.spoken
+        self.health.start()
+        return self.health
 
     def attach_auto_capture(self, worker):
         with self.lock:
@@ -176,6 +220,16 @@ class AdminRuntime:
                 status["arrayOutputReady"] = bool(self.resident.player.ready)
         return status
 
+    def timer_manager(self):
+        """Use the resident scheduler. A web request must never start a second one."""
+        with self.lock:
+            resident = self.resident
+            if resident is None:
+                raise RuntimeError("语音服务尚未就绪。")
+            enabled = (resident.enabled and resident.prepared and resident.player.ready
+                       and not self._wake_suspended() and not resident.stopping)
+            return resident.timers, enabled
+
     def wake_status(self, enabled=None, *, names=None):
         with self.lock:
             resident = self.resident
@@ -239,7 +293,8 @@ class AdminRuntime:
             if not resident.player.ready:
                 raise RuntimeError("当前播报音箱未就绪，请检查客厅音箱或切换为 Mac 测试音频通道。")
             output_mode = getattr(resident.player, "mode", "array")
-        resident.enqueue_announcement(clean, ignore_quiet_hours=True)
+        if not resident.enqueue_announcement(clean, ignore_quiet_hours=True):
+            raise RuntimeError("未加入播报队列，请检查访客模式和家庭状态。")
         return {"ok": True, "output": output_mode, "text": clean}
 
     def _reset(self, *, quiet=False, reason="模式切换，已中断"):

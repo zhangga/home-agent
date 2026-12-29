@@ -15,6 +15,23 @@ from home_agent.wifi_voice import ResidentPlayer, WiFiVoice, test_output as play
 
 
 class ResidentPlayerTests(unittest.TestCase):
+    def test_output_gain_for_synthesized_and_pipelined_audio_on_the_wire(self):
+        samples = np.full(320, 0.8, dtype=np.float32)
+        for direct, gain in ((True, None), (False, None), (False, .75)):
+            peer = Array(16000)
+            with self.subTest(direct=direct), peer.connect(resident=True) as rx, ThreadPoolExecutor(1) as pool:
+                player = ResidentPlayer(rx, synth=lambda *_: samples, gain=lambda: 0.25)
+                frames = rx.frames()
+                self.assertTrue(player.observe(next(frames)))
+                task = (pool.submit(player.speak, "测试", threading.Event()) if direct else
+                        pool.submit(player.play_pcm, samples, 16000, threading.Event(), gain=gain))
+                while not task.done():
+                    player.observe(next(frames))
+                self.assertTrue(task.result())
+                pcm = np.frombuffer(peer.blocks[0], dtype="<i2")
+                np.testing.assert_array_equal(pcm, round((0.6 if gain else 0.2) * 32767))
+                np.testing.assert_allclose(samples, 0.8)
+
     def test_burst_during_speech_or_at_the_tail_does_not_erase_a_block(self):
         # Measure actual send times on a virtual clock. Like the firmware,
         # discard late frames, keep only the first copy, and limit the queue.

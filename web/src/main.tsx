@@ -48,6 +48,8 @@ import { Head, Modal, Feedback } from './layout'
 import { Household } from './household'
 import { PairPhone, PhoneAccess, PhoneSession } from './phone-access'
 import { QaModel } from './qa-model'
+import { Timers } from './timers'
+import { RoomHealth } from './room-health'
 import { ConfigGuide } from './config-guide'
 
 const Plugins = lazy(() => import('./plugins'))
@@ -216,7 +218,10 @@ function Home({ s, open, go, send, pending }: Props) {
       <div className="home-grid">
         <Device s={s} />
         <section className="card service-card">
-          <h2>服务状态</h2>
+          <div className="health-heading">
+            <h2>服务状态</h2>
+            {!onPhone && <RoomHealth paused={s.paused || s.mode !== 'normal' || !!s.switching || !!s.speakerSwitching} />}
+          </div>
           <ServiceRow
             icon={AudioLines}
             label="语音转写"
@@ -256,6 +261,7 @@ function Home({ s, open, go, send, pending }: Props) {
           />
         </section>
       </div>
+      {!onPhone && <Timers />}
       <h2 className="section-title">快捷操作</h2>
       <div className="actions">
         {actions.map(([Icon, name, text, action, tint]) => (

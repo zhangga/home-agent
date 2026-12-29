@@ -4,6 +4,7 @@ import json
 import socket
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,9 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from home_agent.admin_web import create_app, phone_app, start_admin
+from home_agent.health_watch import CHECKS, HealthWatch
+from home_agent.home_store import HouseholdStore
+from home_agent.local_timer import LocalTimerManager
 
 
 ORIGIN = "http://127.0.0.1:8765"
@@ -18,6 +22,115 @@ LIVE = "ws://127.0.0.1:8765/api/live"
 
 
 class AdminWebTests(unittest.TestCase):
+    def test_room_health_is_local_only_and_bad_updates_do_not_change_the_recipient(self):
+        root = self.dist.parent
+        store = HouseholdStore(root / "home.db")
+        store.upsert_member("parent", "小舟", role="parent", instance_id="alice")
+        (root / "data" / "alice").mkdir(parents=True)
+        (root / "config.json").write_text('{"agents":[{"id":"alice","channel":"weixin"}]}')
+        api = "/api/health/room"
+        self.runtime.health = None
+        self.assertEqual(self.client.get(api).status_code, 503)
+        self.runtime.health = HealthWatch(store, lambda: dict.fromkeys(CHECKS, True), ovsa_dir=root,
+                                          repair=Mock(), enabled=lambda: True)
+        self.assertEqual(self.client.get(api).json()["status"], "checking")
+        headers = {"Origin": ORIGIN}
+        state = self.client.post(api, json={"action": "check"}, headers=headers).json()
+        self.assertEqual(state["status"], "healthy")
+        self.assertEqual(len(state["checks"]), 6)
+        action = {"action": "notifications", "member_id": "parent"}
+        self.assertEqual(self.client.post(api, json=action, headers={"Origin": "null"}).status_code, 403)
+        self.assertEqual(self.client.post(api, json=action, headers=headers).json()["notices"]["selected"], "parent")
+        for bad in ([], {}, dict(action, member_id="alice"), dict(action, member_id=None), dict(action, port=8765)):
+            self.assertEqual(self.client.post(api, json=bad, headers=headers).status_code, 400)
+        self.assertEqual(self.client.get(api).json()["notices"]["selected"], "parent")
+        self.assertFalse((root / "data" / "alice" / "owner-notices").exists())
+
+    def test_timers_share_the_resident_queue_and_keep_alarm_gain_independent(self):
+        store = HouseholdStore(self.dist.parent / "home.db")
+        manager = LocalTimerManager(store=store, on_ring=lambda timer: None)
+        self.addCleanup(manager.close)
+        self.runtime.timer_manager.return_value = (manager, True)
+        api = "/api/timers"
+        client = self.enterContext(TestClient(create_app(self.runtime, store=store), base_url=ORIGIN,
+                                              headers={"Origin": ORIGIN}))
+        self.assertEqual(client.get(api).json(), {
+            "items": [], "guest_mode": False, "enabled": True, "alarm_volume": .85, "alarm_gradual": True,
+        })
+        manager.handle_utterance("十分钟后提醒我炖汤")
+        item, = client.get(api).json()["items"]
+        self.assertEqual(item["label"], "炖汤")
+        action = {"action": "adjust", "id": item["id"], "seconds": 60}
+        updated, = client.post(api, json=action).json()["items"]
+        self.assertIn(updated["remaining_s"], (659, 660))
+        self.assertIn("11分钟", manager.handle_utterance("倒计时还有多久"))
+        create = {"action": "create", "kind": "alarm", "time": "06:30", "label": "起床"}
+        self.assertEqual(len(client.post(api, json=create).json()["items"]), 2)
+        self.assertIn("起床", manager.handle_utterance("有哪些闹钟"))
+        settings = {"action": "settings", "alarm_volume": .42, "alarm_gradual": False}
+        changed = client.post(api, json=settings).json()
+        self.assertEqual((changed["alarm_volume"], changed["alarm_gradual"]), (.42, False))
+        output = HouseholdStore(store.db_path).get_output_settings()
+        self.assertEqual((output["alarm_volume"], output["output_volume"]), (.42, .85))
+        self.assertEqual(client.post(api, json=create, headers={"Origin": "null"}).status_code, 403)
+        self.assertEqual(client.post(api, content="null", headers={"Content-Type": "application/json"}).status_code, 400)
+        for bad in ([], {}, dict(settings, output_volume=.2), dict(settings, alarm_volume=True),
+                    dict(settings, alarm_gradual=1), dict(settings, alarm_volume=.199),
+                    dict(action, seconds=False), dict(action, action="snooze"),
+                    dict(create, time="24:30"), dict(create, time="08:05", label="a" * 33)):
+            with self.subTest(bad=bad):
+                self.assertEqual(client.post(api, json=bad).status_code, 400)
+        self.assertEqual(manager.active_count(), 2)
+        self.runtime.timer_manager.return_value = (manager, False)
+        self.assertEqual(client.post(api, json=create).status_code, 400)
+        self.runtime.timer_manager.return_value = (manager, True)
+        store.set_guest_mode(True)
+        self.assertTrue(client.get(api).json()["guest_mode"])
+        self.assertEqual(client.post(api, json=create).status_code, 400)
+        self.assertEqual(client.post(api, json={"action": "cancel", "id": item["id"]}).status_code, 200)
+        self.assertEqual(client.post(api, json=action).status_code, 400)
+        self.assertEqual(manager.active_count(), 1)
+        self.assertEqual(self.client.get(api).status_code, 503)
+
+    def test_output_settings_persist_and_whisper_is_independent_of_quiet_hours(self):
+        store = HouseholdStore(self.dist.parent / "home.db")
+        api = "/api/tts/output"
+        with TestClient(create_app(self.runtime, store=store), base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+            data = client.get(api).json()
+            self.assertEqual(data["output_volume"], 0.85)
+            self.assertTrue(data["notice_chime_enabled"])
+            self.assertTrue(data["night_whisper_enabled"])
+            for h, m, active in [(20, 59, False), (21, 0, True), (0, 0, True), (7, 29, True), (7, 30, False)]:
+                settings = store.get_output_settings(now=datetime(2026, 1, 1, h, m))
+                self.assertEqual(settings["night_whisper_active"], active)
+                self.assertEqual(settings["effective_volume"], 0.4675 if active else 0.85)
+            patch_data = {"output_volume": .6, "night_whisper_start": "12:00", "night_whisper_end": "13:00",
+                          "night_whisper_scale": .4, "notice_chime_enabled": False}
+            self.assertEqual(client.put(api, json=patch_data).status_code, 200)
+            with patch("home_agent.home_store.local_now", return_value=datetime(2026, 1, 1, 12, 30).astimezone()):
+                restarted = HouseholdStore(store.db_path)
+                self.assertEqual(restarted.output_gain(), .24)
+                self.assertFalse(restarted.get_state()["in_quiet_hours"])
+                self.assertFalse(restarted.get_output_settings()["notice_chime_enabled"])
+                self.assertEqual(restarted.update_output_settings({}, step=1)["output_volume"], .7)
+                self.assertEqual(client.get(api).json()["effective_volume"], .28)
+                self.assertEqual(client.put(api, json={"night_whisper_enabled": False}).json()["effective_volume"], .7)
+                self.assertEqual(restarted.output_gain(), .7)
+
+    def test_output_rejects_invalid_and_partial_updates(self):
+        store = HouseholdStore(self.dist.parent / "home.db")
+        api = "/api/tts/output"
+        with TestClient(create_app(self.runtime, store=store), base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+            for data in ([], {}, {"output_volume": True}, {"output_volume": .19}, {"output_volume": 1.1},
+                         {"output_volume": .555}, {"output_volume": "0.5"}, {"night_whisper_scale": 0},
+                         {"night_whisper_enabled": 1}, {"notice_chime_enabled": "false"}, {"guest_mode": True},
+                         {"night_whisper_start": "24:00"}, {"output_volume": .7, "night_whisper_start": "07:30"}):
+                with self.subTest(data=data):
+                    self.assertEqual(client.put(api, json=data).status_code, 400)
+                    self.assertEqual(store.get_output_settings()["output_volume"], .85)
+            self.assertEqual(client.put(api, json={"output_volume": .5}, headers={"origin": "null"}).status_code, 403)
+            self.assertEqual(self.client.get(api).status_code, 503)
+
     def setUp(self):
         self.runtime = Mock()
         self.runtime.snapshot.return_value = {"mode": "test"}
@@ -262,11 +375,48 @@ class AdminWebTests(unittest.TestCase):
         origin = f"https://{session.network.address}:8766"
         with TestClient(phone_app(session, 8766), base_url=origin, headers={"Origin": origin}) as phone:
             self.assertEqual(phone.get("/api/household/notes").status_code, 404)
+            for endpoint in ("intake", "pickups", "medicines"):
+                self.assertEqual(phone.post("/api/household/" + endpoint, json={"action": "list"}).status_code, 404)
             self.assertEqual(phone.delete("/api/household/notes/" + "a" * 32).status_code, 404)
+            self.assertEqual(phone.get("/api/tts/output").status_code, 404)
+            self.assertEqual(phone.put("/api/tts/output", json={"output_volume": .4}).status_code, 404)
+            self.assertEqual(phone.get("/api/tts/chime").status_code, 404)
+            self.assertEqual(phone.get("/api/timers").status_code, 404)
+            self.assertEqual(phone.get("/api/health/room").status_code, 404)
+            self.assertEqual(phone.post("/api/health/room", json={"action": "check"}).status_code, 404)
+            self.assertEqual(phone.post("/api/timers", json={"action": "cancel", "id": 1}).status_code, 404)
+
+    def test_intake_routes_on_local_admin_hide_codes_by_default(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store = HouseholdStore(root / "intake.db")
+        app = create_app(self.runtime, dist=self.dist, store=store, ovsa_dir=root)
+        client = self.enterContext(TestClient(app, base_url=ORIGIN))
+        url = "/api/household"
+        def call(path, **data):
+            result = client.post(url + "/" + path, json=data, headers={"Origin": ORIGIN})
+            self.assertEqual(result.headers.get("cache-control"), "no-store")
+            return result
+        entries = [dict(kind="pickup", station="西门", code="T-001-6029"),
+                   dict(kind="medicine", item_name="示例", location="抽屉", expires_on="2028-04")]
+        self.assertEqual(client.post(url + "/intake", json={"action": "list"}).status_code, 403)
+        self.assertEqual(call("intake", action="save", entries=entries).status_code, 400)
+        self.assertEqual(call("pickups", action="list", include_codes="no").status_code, 400)
+        self.assertEqual(call("medicines", action="delete", batch_id=True).status_code, 400)
+        self.assertEqual(call("intake", action="save", entries=entries, confirmed=True).status_code, 200)
+        snap = client.get(url)
+        self.assertNotIn("T-001-6029", snap.text)
+        self.assertEqual(snap.json()["pickups"]["count"], 1)
+        self.assertEqual(snap.json()["medicine_batches"][0]["expires_on"], "2028-04")
+        self.assertNotIn("T-001-6029", call("pickups", action="list").text)
+        shown = call("pickups", action="list", station="西门", include_codes=True).json()
+        item = shown["groups"][0]["pickups"][0]
+        self.assertEqual(item["code"], "T-001-6029")
+        self.assertEqual(call("pickups", action="collect", pickup_ids=[item["id"]]).json()["remaining"], 0)
+        batch = call("medicines", action="list").json()["batches"][0]
+        self.assertTrue(call("medicines", action="delete", batch_id=batch["batch_id"]).json()["deleted"])
+        self.assertFalse(client.get(url).json()["medicine_batches"])
 
     def test_household_api_crud_and_guest_mode(self):
-        from home_agent.home_store import HouseholdStore
-
         with tempfile.TemporaryDirectory() as tmp:
             store = HouseholdStore(Path(tmp) / "household.db")
             app = create_app(self.runtime, dist=self.dist, store=store, ovsa_dir=Path(tmp))
@@ -280,6 +430,7 @@ class AdminWebTests(unittest.TestCase):
                     client.post("/api/household/guest-mode", json={"enabled": True}, headers=headers).json()["guest_mode"],
                     True,
                 )
+                self.runtime.resident.interrupt_for_mode.assert_called_once_with("guest")
                 self.assertEqual(
                     client.post("/api/household/items", json={"item_name": "车钥匙", "location": "玄关"}, headers=headers).status_code,
                     200,

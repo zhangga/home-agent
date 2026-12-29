@@ -9,6 +9,7 @@ import {
   ListChecks,
   MapPin,
   MessageSquareText,
+  Package,
   Plus,
   Radio,
   RefreshCw,
@@ -31,10 +32,11 @@ import {
 import { AutoCapturePanel } from './auto-capture'
 import { BriefingsPanel } from './briefings'
 import { FamilyNotesPanel } from './family-notes'
+import { MedicineLabels, PickupPanel } from './intake'
 import { TimetablePanel } from './timetable'
 import './household.css'
 
-type SubTab = 'lists' | 'notes' | 'courses' | 'briefings' | 'items' | 'schedules' | 'members' | 'relays' | 'auto-capture'
+type SubTab = 'lists' | 'pickups' | 'notes' | 'courses' | 'briefings' | 'items' | 'schedules' | 'members' | 'relays' | 'auto-capture'
 
 const roleLabels: Record<HouseholdMember['role'], string> = {
   parent: '家长',
@@ -164,8 +166,10 @@ export function Household({ initialTab = 'lists' }: { initialTab?: SubTab }) {
     if (!data) return []
     const q = itemSearch.trim().toLowerCase()
     if (!q) return data.items
+    const matching = new Set(data.medicine_batches?.filter(b =>
+      (b.specification + ' ' + b.expires_on).toLowerCase().includes(q)).map(b => b.item_id))
     return data.items.filter((i) =>
-      `${i.item_name} ${i.location} ${i.note} ${i.aliases.join(' ')}`.toLowerCase().includes(q)
+      matching.has(i.id) || `${i.item_name} ${i.location} ${i.note} ${i.aliases.join(' ')}`.toLowerCase().includes(q)
     )
   }, [data, itemSearch])
 
@@ -235,6 +239,11 @@ export function Household({ initialTab = 'lists' }: { initialTab?: SubTab }) {
           <ListChecks size={16} />共享清单 <span className="hh-count">{totalListCount}</span>
         </button>
         {!onPhone && (
+          <button className="hh-tab" role="tab" aria-selected={tab === 'pickups'} onClick={() => setTab('pickups')}>
+            <Package size={16} />快递取件 <span className="hh-count">{data?.pickups?.count ?? 0}</span>
+          </button>
+        )}
+        {!onPhone && (
           <button className="hh-tab" role="tab" aria-selected={tab === 'notes'} onClick={() => setTab('notes')}>
             <BookOpen size={16} />共享资料
           </button>
@@ -279,6 +288,8 @@ export function Household({ initialTab = 'lists' }: { initialTab?: SubTab }) {
         <TimetablePanel timetable={data.timetable} members={data.members} busy={busy} run={run} removeItem={removeItem} />
       ) : tab === 'briefings' ? (
         <BriefingsPanel briefings={data.briefings} members={data.members} busy={busy} run={run} />
+      ) : tab === 'pickups' && !onPhone ? (
+        <PickupPanel data={data.pickups} busy={busy} run={run} />
       ) : tab === 'lists' ? (
         <section className="card panel">
           <form
@@ -432,8 +443,8 @@ export function Household({ initialTab = 'lists' }: { initialTab?: SubTab }) {
                 aria-label="搜索物品"
                 value={itemSearch}
                 onChange={(e) => setItemSearch(e.target.value)}
-                placeholder="按物品名或位置筛选…"
-                style={{ padding: '7px 11px', borderRadius: 10, border: '1px solid #d4ddd7', width: 260 }}
+                placeholder="按名称、位置、规格或有效期筛选…"
+                style={{ padding: '7px 11px', borderRadius: 10, border: '1px solid #d4ddd7', width: 285, minWidth: 0 }}
               />
             </div>
           )}
@@ -444,9 +455,10 @@ export function Household({ initialTab = 'lists' }: { initialTab?: SubTab }) {
             </div>
           ) : (
             <div>
-              {filteredItems.map((item) => (
-                <div className="hh-row" key={item.id}>
-                  <div className="hh-row-main">
+              {filteredItems.map((item) => {
+                const batches = data.medicine_batches?.filter(b => b.item_id === item.id) ?? []
+                return <div className="hh-row" key={item.id}>
+                  <div className="hh-row-main wrap-anywhere">
                     <strong>{item.item_name}</strong>
                     <span className="ml-2" style={{ color: 'var(--green)', fontWeight: 500 }}>→ {item.location}</span>
                     {item.source === 'auto_capture' && <span className="ml-2 hh-tag quiet">自动收录</span>}
@@ -456,17 +468,18 @@ export function Household({ initialTab = 'lists' }: { initialTab?: SubTab }) {
                       <span>更新人：{item.updated_by || '家人'}</span>
                       <span>{fmtTime(item.updated_at)}</span>
                     </div>
+                    {batches.length > 0 && <MedicineLabels batches={batches} busy={busy} run={run} />}
                   </div>
-                  <button
+                  {!batches.length && <button
                     className="icon danger"
                     aria-label={'删除物品 ' + item.item_name}
                     disabled={busy}
                     onClick={() => run(() => householdApi.deleteItem(item.item_name))}
                   >
                     <Trash2 size={16} />
-                  </button>
+                  </button>}
                 </div>
-              ))}
+              })}
             </div>
           )}
         </section>

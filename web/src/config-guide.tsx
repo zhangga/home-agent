@@ -307,7 +307,7 @@ export function ConfigGuide() {
                 本机负责收音、识别、播报和本地快指令。免唤醒自动收录默认关闭，开启后每批整理前会核对麦克当前使用的运行时和模型。
               </p>
               <ul className="cg-bullets">
-                <li><strong>本地快指令（&lt;50ms）</strong>：唤醒检测、12 秒连续追问、随时喊停、5 秒传话极速取消、报时与本地倒计时</li>
+                <li><strong>本地快指令</strong>包括调节音量、复述上一条回答、随时喊停、5 秒内取消传话、报时与倒计时。唤醒后可在 12 秒内连续追问。</li>
                 <li>
                   <strong>ASR 本地转写模型</strong>：<code>Qwen3-ASR</code> / <code>Paraformer</code>（带家庭热词）
                   {' · '}<a className="footer-link" href="#speech">去语音识别</a>

@@ -71,7 +71,7 @@ test('语音与播报 • 展示标准麦克实例状态、无旧模型选择框
   await expect(wake).toContainText('麦克 · 标准 SuperAgent')
   await expect(wake).toContainText('标准实例 · codex · example-codex-model')
   await expect(wake).toContainText('已就绪')
-  await expect(wake).toContainText('进行中倒计时 1')
+  await expect(wake).toContainText('计时器与闹钟共 1 个')
   await expect(wake).toContainText('也可以先叫“麦克”，听到“我在”后，6 秒内开口提问。')
   await expect(wake).toContainText('12 秒内全家人可直接接力追问')
 

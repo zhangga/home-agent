@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import threading
 from contextlib import suppress
 from pathlib import Path
@@ -20,6 +21,7 @@ from . import qa_settings
 from .family_notes import FamilyNotes, NoteConflict
 from .home_delivery import DEFAULT_OVSA_DIR, HouseholdDispatcher
 from .home_store import HouseholdStore
+from .household_intake import HouseholdIntake
 from .hotwords import (
     MAX_HOTWORDS_BYTES,
     inspect_hotwords_file,
@@ -189,10 +191,13 @@ def _household_snapshot(store: HouseholdStore, ovsa_dir: Path = DEFAULT_OVSA_DIR
     brief_settings = store.get_briefing_settings()
     need_weather = brief_settings["morning_include_weather"] or brief_settings["bedtime_include_weather"]
     forecast = fetch_weather_forecast(brief_settings["city"]) if need_weather else None
+    intake = HouseholdIntake(store)
     return {
         "state": store.get_state(),
         "members": store.list_members(),
         "items": store.find_item_locations(),
+        "medicine_batches": intake.medicines({})["batches"],
+        "pickups": intake.pickups({}),  # Never include codes in dashboard polling.
         "schedules": store.list_schedules(status="active"),
         "lists": store.get_lists(include_checked=True),
         "relays": store.list_recent_relays(limit=20),
@@ -228,6 +233,88 @@ def _household_routes(
         if store is None:
             raise RuntimeError("家庭事实库尚未启用。")
         return store
+
+    def room_health_status(update: dict | None):
+        watch = getattr(runtime, "health", None)
+        if watch is None:
+            raise RuntimeError("自检尚未启动。")
+        if update is not None:
+            if update == {"action": "check"}:
+                watch.check()
+            elif update.keys() == {"action", "member_id"} and update["action"] == "notifications":
+                watch.delivery.configure(update["member_id"])
+            else:
+                raise ValueError("请提供有效的自检或通知设置。")
+        return watch.snapshot()
+
+    @app.api_route("/api/health/room", methods=["GET", "POST"])
+    async def room_health(request: Request):
+        update = None
+        if request.method == "POST":
+            update = await _payload(request)
+            if not update:
+                return JSONResponse({"error": "请提供自检或通知设置。"}, status_code=400)
+        try:
+            return await asyncio.to_thread(room_health_status, update)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (RuntimeError, OSError, sqlite3.Error):
+            return JSONResponse({"error": "暂时无法核对自检状态或通知设置。"}, status_code=503)
+
+    def timer_status(update: dict | None):
+        db = need_store()
+        if runtime is None:
+            raise RuntimeError("语音服务尚未就绪。")
+        timers, enabled = runtime.timer_manager()
+        guest = db.get_state()["guest_mode"]
+        if update is not None:
+            action = update.get("action")
+            if action == "settings":
+                changes = {k: v for k, v in update.items() if k != "action"}
+                if not changes or changes.keys() - {"alarm_volume", "alarm_gradual"}:
+                    raise ValueError("请提供有效的响铃设置。")
+                db.update_output_settings(changes)
+            else:
+                if action in ("create", "snooze", "adjust") and (guest or not enabled):
+                    raise ValueError("请先退出访客模式、开启常驻唤醒并确认音箱已就绪。")
+                timers.apply(update)
+        output = db.get_output_settings()
+        return {
+            "items": timers.snapshot(), "enabled": enabled, "guest_mode": guest,
+            "alarm_volume": output["alarm_volume"], "alarm_gradual": output["alarm_gradual"],
+        }
+
+    @app.api_route("/api/timers", methods=["GET", "POST"])
+    async def local_timers(request: Request):
+        update = None
+        if request.method == "POST":
+            update = await _payload(request)
+            if not update:
+                return JSONResponse({"error": "请提供有效的计时操作。"}, status_code=400)
+        try:
+            return await asyncio.to_thread(timer_status, update)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (RuntimeError, OSError, sqlite3.Error):
+            return JSONResponse({"error": "计时器暂不可用，请刷新页面核对。"}, status_code=503)
+
+    @app.api_route("/api/tts/output", methods=["GET", "PUT"])
+    async def speech_output(request: Request):
+        try:
+            if request.method == "GET":
+                return await asyncio.to_thread(need_store().get_output_settings)
+            body = await _payload(request)
+            return await asyncio.to_thread(need_store().update_output_settings, body)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (RuntimeError, OSError, sqlite3.Error):
+            return JSONResponse({"error": "暂时无法读取或保存音量设置。"}, status_code=503)
+
+    @app.get("/api/tts/chime")
+    def preview_chime():
+        from .room_speech import notice_chime, preview_wav
+
+        return Response(preview_wav(notice_chime(16000)), media_type="audio/wav")
 
     @app.get("/api/household")
     async def household_get():
@@ -274,7 +361,11 @@ def _household_routes(
         if body is None or type(body.get("enabled")) is not bool:
             return JSONResponse({"error": "请传入 enabled 布尔值。"}, status_code=400)
         try:
-            return await asyncio.to_thread(need_store().set_guest_mode, body["enabled"])
+            state = await asyncio.to_thread(need_store().set_guest_mode, body["enabled"])
+            resident = getattr(runtime, "resident", None)
+            if state["guest_mode"] and resident is not None:
+                await asyncio.to_thread(resident.interrupt_for_mode, "guest")
+            return state
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=503)
 
@@ -306,6 +397,30 @@ def _household_routes(
             return {"deleted": deleted}
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=503)
+
+    async def household_operation(request: Request, operation):
+        body = await _payload(request, limit=128 * 1024)
+        if not body or "action" not in body:
+            return JSONResponse({"error": "请指定要执行的操作。"}, status_code=400)
+        try:
+            intake = HouseholdIntake(need_store(), actor="管理页")
+            return await asyncio.to_thread(operation, intake, body)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (RuntimeError, sqlite3.Error):
+            return JSONResponse({"error": "暂时无法处理家庭登记，请刷新后重试。"}, status_code=503)
+
+    @app.post("/api/household/intake")
+    async def household_intake(request: Request):
+        return await household_operation(request, HouseholdIntake.intake)
+
+    @app.post("/api/household/pickups")
+    async def household_pickups(request: Request):
+        return await household_operation(request, HouseholdIntake.pickups)
+
+    @app.post("/api/household/medicines")
+    async def household_medicines(request: Request):
+        return await household_operation(request, HouseholdIntake.medicines)
 
     @app.post("/api/household/items")
     async def household_item_set(request: Request):

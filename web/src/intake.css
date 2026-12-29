@@ -1,0 +1,148 @@
+.pickup-heading,
+.pickup-buttons,
+.pickup-code,
+.pickup-row,
+.pickup-heading h3,
+.medicine-labels > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pickup-heading {
+  justify-content: space-between;
+  gap: 12px;
+}
+.pickup-heading h2 {
+  font-weight: 650;
+  font-size: 18px;
+}
+.pickup-heading p,
+.pickup-empty p,
+.pickup-hint {
+  font-size: 13px;
+  margin-top: 5px;
+  color: var(--muted);
+}
+.hh-form.pickup-form {
+  margin-top: 18px;
+  align-items: flex-end;
+}
+.pickup-form label {
+  flex: 1 1 145px;
+  min-width: 0;
+  color: #42524b;
+  font-size: 13px;
+  font-weight: 500;
+}
+.pickup-form input {
+  display: block;
+  width: 100%;
+  height: 39px;
+  margin-top: 5px;
+  font-weight: 400;
+}
+.pickup-form input:disabled {
+  background: #eef1ef;
+}
+.pickup-form .btn {
+  margin-bottom: 1px;
+}
+.pickup-empty svg {
+  margin: 0 auto 9px;
+  color: var(--green);
+}
+.pickup-empty strong {
+  color: var(--ink);
+}
+.pickup-notice {
+  color: var(--green);
+  margin-bottom: 14px;
+  font-size: 14px;
+}
+.pickup-station {
+  margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  overflow: hidden;
+}
+.pickup-station .pickup-heading {
+  background: #f5f9f6;
+  padding: 12px 16px;
+}
+.pickup-heading h3 {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--green);
+  overflow-wrap: anywhere;
+}
+.pickup-heading h3 small {
+  font-size: 13px;
+  font-weight: 500;
+}
+.pickup-row {
+  gap: 12px;
+  padding: 13px 16px;
+  border-top: 1px solid #edf1ed;
+}
+.pickup-code {
+  flex: 1 1 210px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.pickup-code strong,
+.pickup-code span[aria-label] {
+  color: var(--ink);
+  font: 600 17px ui-monospace, monospace;
+  letter-spacing: 1px;
+  overflow-wrap: anywhere;
+}
+.pickup-code span[aria-label] {
+  color: #87958e;
+}
+.pickup-date {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  font-size: 13px;
+  flex: 1 1 196px;
+}
+.pickup-date > span:last-child {
+  font-size: 12px;
+  color: var(--muted);
+}
+.pickup-row .pickup-buttons {
+  margin-left: auto;
+}
+.pickup-hint {
+  margin-top: 16px;
+}
+.medicine-labels {
+  margin-top: 10px;
+  background: #f5f9f6;
+  padding: 3px 12px;
+  border-radius: 12px;
+  color: var(--green);
+  font-size: 13px;
+}
+.medicine-labels > div {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 2fr) auto;
+  padding: 4px 0;
+}
+.medicine-labels > div + div {
+  border-top: 1px solid var(--line);
+}
+.medicine-labels .icon {
+  margin-left: auto;
+}
+@media (max-width: 540px) {
+  .pickup-station .pickup-heading, .pickup-row { padding: 12px; }
+  .pickup-form .btn { width: 100%; }
+  .pickup-buttons .btn.small { padding: 0 10px; gap: 5px; }
+  .medicine-labels > div { grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 8px; }
+  .medicine-labels span + span { grid-column: 2; }
+  .medicine-labels .icon { grid-column: 3; grid-row: 1 / 3; }
+}

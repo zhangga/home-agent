@@ -115,6 +115,40 @@ class SchoolNoticeTest(unittest.TestCase):
         self.assertEqual(self.store.schedules_for_date(self.pickup["date"])[0]["time"], "16:00")
         self.assertIn("16:00", self.store.resolve_daily_courses(self.pickup["date"])["announcement_text"])
 
+    def test_preparations_deadlines_and_pickup_flow_once_into_both_briefings(self):
+        day = self.pickup["date"]
+        clothing = dict(kind="wear", date=day, title="穿校服")
+        payment = dict(kind="payment", date=day, title="缴纳活动费", time="13:30")
+        changes = [dict(kind="bring", date=day, title="带跳绳"), clothing, payment, self.pickup]
+        saved = self.save(*changes)
+        self.assertEqual(saved, self.save(*changes))
+        self.assertEqual(len(self.ov.notes.find()), 1)
+        self.assertEqual(len(self.store.list_schedules()), 4)
+        for scheduled in self.store.list_schedules():
+            self.assertEqual(scheduled["channel"], "none")
+            self.assertIsNone(scheduled["next_notify_at"])
+        for text in (self.store.resolve_daily_courses(day)["announcement_text"],
+                     self.store.resolve_morning_briefing(day)["spoken_text"],
+                     self.store.resolve_bedtime_summary(day)["weixin_text"]):
+            for term in ("带跳绳", "穿校服", "缴纳活动费", "13:30", "15:10"):
+                self.assertEqual(text.count(term), 1, text)
+        self.save(dict(payment, previous_date=day, date="2027-01-07"))
+        self.assertNotIn("缴纳活动费", self.store.resolve_morning_briefing(day)["spoken_text"])
+        self.assertIn("缴纳活动费", self.store.resolve_bedtime_summary("2027-01-07")["weixin_text"])
+        self.assertIn("科学", self.store.resolve_daily_courses(day)["announcement_text"])
+
+    def test_invalid_preparations_rejected_before_openviking(self):
+        for change in (dict(kind="payment", title="缴纳活动费", details="支付链接"),
+                       dict(kind="payment", title="缴纳活动费 30 元"),
+                       dict(kind="payment", title="转账 123456789"),
+                       dict(kind="payment", title="缴费 https://example.invalid"),
+                       dict(kind="wear", title="穿校服", replaces_classes=True),
+                       dict(kind="bring", title="带水壶", end_date="2027-01-08")):
+            with self.assertRaises(ValueError):
+                self.save(dict(change, date="2027-01-06"))
+        self.assertFalse(self.ov.requests)
+        self.assertFalse(self.store.list_schedules())
+
     def test_range_special_dismissal_and_exams_when_regular_classes_continue(self):
         changes = [
             {"kind": "dismissal", "date": "2027-01-08", "end_date": "2027-01-12",

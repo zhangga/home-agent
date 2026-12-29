@@ -4,7 +4,6 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, wait
 import io
 from pathlib import Path
-import re
 import sys
 import threading
 import time
@@ -13,6 +12,7 @@ import wave
 import numpy as np
 
 from . import qa_settings
+from .stream_tts import normalize_for_speech, split_sentences
 from .usb_voice import (
     USBVoiceError,
     UnsupportedSpeech,
@@ -34,6 +34,26 @@ SAMPLE = "地球的天然卫星是月球，也就是我们常说的月亮。"
 LOCAL_TRANSITIONS = ("嗯，我想想。", "好，我看看。", "稍等一下啊。")
 WAKE_ACKNOWLEDGEMENT = "我在。"
 _CLIP_RATE = 24000
+
+
+def notice_chime(rate: int) -> np.ndarray:
+    """Two soft, overlapping strikes with a short attack and a silent tail."""
+    clip = np.zeros(round(rate * 0.35), dtype=np.float32)
+    for start, frequency in ((0.0, 880), (0.14, 660)):
+        offset = round(rate * start)
+        t = np.arange(round(rate * 0.20)) / rate
+        envelope = (1 - np.exp(-t / 0.006)) * np.exp(-t / 0.055)
+        envelope *= np.minimum(1, (0.20 - t) / 0.02)
+        clip[offset:offset + len(t)] += 0.12 * envelope * np.sin(2 * np.pi * frequency * t)
+    return clip
+
+
+def preview_wav(samples: np.ndarray) -> bytes:
+    data = io.BytesIO()
+    with wave.open(data, "wb") as f:
+        f.setparams((1, 2, 16000, 0, "NONE", ""))
+        f.writeframes(np.rint(np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes())
+    return data.getvalue()
 
 
 def _valid_speed(value) -> bool:
@@ -209,6 +229,7 @@ class RoomSpeech:
     def synthesize(self, text, rate, cancelled):
         if cancelled():
             return None
+        text = normalize_for_speech(text)
         if not text.strip() or len(text) > 240:
             raise USBVoiceError("本地合成只接受 1–240 字的短答")
         try:
@@ -251,11 +272,7 @@ class RoomSpeech:
                 if raw is None:
                     raise RuntimeError("试听暂不可用。")
                 audio = _trim_silence(raw, 16000)
-            data = io.BytesIO()
-            with wave.open(data, "wb") as f:
-                f.setparams((1, 2, 16000, 0, "NONE", ""))
-                f.writeframes(np.rint(audio * 32767).astype("<i2").tobytes())
-            return data.getvalue()
+            return preview_wav(audio)
         finally:
             self._preview.release()
 
@@ -271,17 +288,7 @@ class RoomSpeech:
             raise RuntimeError("正在试听其他内容，请稍候再试。")
         try:
             chunks: list[np.ndarray] = []
-            # Split long announcements cleanly on sentence boundaries so Kokoro stays well within length limits.
-            parts = [p.strip() for p in re.split(r"(?<=[。！？；;!?])", clean) if p.strip()]
-            if not parts:
-                parts = [clean]
-            merged: list[str] = []
-            for p in parts:
-                if merged and len(merged[-1]) + len(p) <= 120:
-                    merged[-1] += p
-                else:
-                    merged.append(p[:200])
-            for seg in merged:
+            for seg in split_sentences(clean):
                 if choice["engine"] == "kokoro":
                     piece = self._render(seg, choice, 16000, lambda: False)
                 else:
@@ -294,12 +301,7 @@ class RoomSpeech:
                     chunks.append(np.zeros(int(16000 * 0.12), dtype=np.float32))
             if not chunks:
                 raise RuntimeError("试听合成失败，请稍后重试。")
-            audio = np.concatenate(chunks)
-            data = io.BytesIO()
-            with wave.open(data, "wb") as f:
-                f.setparams((1, 2, 16000, 0, "NONE", ""))
-                f.writeframes(np.rint(np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes())
-            return data.getvalue()
+            return preview_wav(np.concatenate(chunks))
         finally:
             self._preview.release()
 

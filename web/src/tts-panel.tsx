@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Check, LoaderCircle, Play, Square, Volume2 } from 'lucide-react'
+import { TtsOutput } from './tts-output'
 import './tts-panel.css'
 
 type Engine = 'kokoro' | 'system'
@@ -147,6 +148,7 @@ export function TtsPanel() {
       <h2>播报声音</h2>
       {error ? <p>{error} <button className="link" onClick={() => settings()}>重读播报设置</button></p>
         : <p>正在读取播报设置…</p>}
+      <TtsOutput />
     </section>
   )
 
@@ -241,6 +243,7 @@ export function TtsPanel() {
           {error && <p className="warnline" role="alert">{error}</p>}
         </>
       )}
+      <TtsOutput />
     </section>
   )
 }

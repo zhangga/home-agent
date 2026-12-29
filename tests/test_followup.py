@@ -2,7 +2,9 @@
 
 import json
 import os
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import numpy as np
@@ -11,9 +13,12 @@ from home_agent import followup
 
 
 class FollowupTest(unittest.TestCase):
-    def test_only_synthetic_examples_are_cached(self):
-        self.addCleanup(followup._weights.cache_clear)
+    def setUp(self):
         followup._weights.cache_clear()
+        self.addCleanup(followup._weights.cache_clear)
+
+    @patch("home_agent.followup._classify_followup", return_value="ignore")
+    def test_only_synthetic_examples_are_cached(self, check):
         with patch.object(followup, "_embed") as embed:
             embed.side_effect = lambda texts: np.eye(len(texts), 1024)
             for text in ["第一条语音", "第二条语音"]:
@@ -22,6 +27,72 @@ class FollowupTest(unittest.TestCase):
             self.assertNotIn("原问题", embed.call_args_list[0].args[0])
             self.assertEqual(embed.call_args_list[1].args[0], ["第一条语音", "原问题", "原回答"])
             self.assertEqual(embed.call_args_list[2].args[0], ["第二条语音", "原问题", "原回答"])
+
+    @patch("home_agent.followup._ollama")
+    def test_warmup_uses_fixed_inputs_and_same_context_after_idle(self, model):
+        def respond(path, body, **kwargs):
+            if path == "/api/embed":
+                self.assertEqual(body["options"], {"num_ctx": 1536})
+                self.assertFalse(body["truncate"])
+                return {"embeddings": np.eye(len(body["input"]), 1024)}
+            self.assertEqual(path, "/api/chat")
+            self.assertEqual(body["options"]["num_ctx"], 2048)
+            self.assertFalse(body["think"])
+            self.assertNotIn("tools", body)
+            return {"done": True, "message": {"content": "1"}}
+
+        model.side_effect = respond
+        followup.prepare_followup_weights()
+        self.assertEqual(model.call_count, 1)
+        self.assertEqual(model.call_args.args[1]["input"], [s for g in followup._EXAMPLES for s in g])
+        for _ in range(2):
+            model.reset_mock()
+            self.assertTrue(followup.warm_followup_models(lambda: False))
+            embed, chat = model.call_args_list
+            self.assertEqual(embed.args[1]["input"], ["那再加一呢？", "一加一等于几？", "二。"])
+            messages = chat.args[1]["messages"]
+            self.assertEqual(len(messages), 2 + 2 * len(followup._FOLLOWUP_EXAMPLES))
+            self.assertEqual(messages[-1]["content"], "上一问：一加一等于几？\n上一答：二。\n新话语：那再加一呢？")
+
+        model.reset_mock()
+        followup.judge_followup("原问题", "原回答", "新话语")
+        self.assertEqual(model.call_args_list[0].args[1]["input"], ["新话语", "原问题", "原回答"])
+
+    @patch("home_agent.followup._classify_followup")
+    @patch("home_agent.followup._embed")
+    def test_warmup_yields_between_stages(self, embed, check):
+        embed.side_effect = lambda texts: np.eye(len(texts), 1024)
+        cancelled = iter([False, True])
+        self.assertFalse(followup.warm_followup_models(lambda: next(cancelled)))
+        self.assertEqual(embed.call_count, 2)
+        check.assert_not_called()
+
+    @patch("home_agent.followup._classify_followup", return_value="ignore")
+    @patch("home_agent.followup._embed")
+    def test_concurrent_first_check_shares_only_the_required_fit(self, embed, check):
+        warming, release, live = threading.Event(), threading.Event(), threading.Event()
+
+        def vectors(texts):
+            if len(texts) > 3:
+                warming.set()
+                self.assertTrue(release.wait(2))
+            return np.eye(len(texts), 1024)
+
+        def judge():
+            live.set()
+            return followup.judge_followup("原问题", "原回答", "新话语")
+
+        embed.side_effect = vectors
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            startup = workers.submit(followup.prepare_followup_weights)
+            self.assertTrue(warming.wait(1))
+            decision = workers.submit(judge)
+            self.assertTrue(live.wait(1))
+            release.set()
+            startup.result(timeout=1)
+            self.assertEqual(decision.result(timeout=1), "ignore")
+        self.assertEqual(embed.call_count, 2)
+        self.assertEqual(embed.call_args.args[0], ["新话语", "原问题", "原回答"])
 
     @patch("home_agent.followup.http.client.HTTPConnection")
     def test_fixed_local_endpoint_no_redirects_or_invalid_vectors(self, connection):
@@ -37,8 +108,39 @@ class FollowupTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 followup._embed(["测试"])
 
+    @patch("home_agent.followup._weights")
+    @patch("home_agent.followup._embed")
     @patch("home_agent.followup._ollama")
-    def test_only_complete_enum_result_can_classify_followup(self, model):
+    def test_warmup_requires_a_complete_label_including_valid_ignore(self, model, embed, weights):
+        for result in [
+            {"done": False, "message": {"content": "1"}},
+            {"done": 1, "message": {"content": "1"}},
+            {"message": {"content": "1"}},
+            {"done": True, "message": {"content": "3"}},
+            {"done": True, "message": {"content": "1。"}},
+            {"done": True, "message": {"content": " "}},
+            {"done": True, "message": {"content": 1}},
+            {"done": True, "message": {}},
+            {"done": True, "message": None},
+            {"done": True},
+            None,
+        ]:
+            with self.subTest(result=result):
+                model.return_value = result
+                self.assertFalse(followup.warm_followup_models(lambda: False))
+        for content in ("0", " 1\n", "2"):
+            with self.subTest(content=content):
+                model.return_value = {"done": True, "message": {"content": content}}
+                self.assertTrue(followup.warm_followup_models(lambda: False))
+
+    @patch("home_agent.followup._weights")
+    @patch("home_agent.followup._embed")
+    @patch("home_agent.followup._ollama")
+    def test_only_complete_enum_result_can_classify_followup(self, model, embed, weights):
+        # Pass the embedding screen for both continuations and corrections.
+        embed.return_value = np.eye(3)
+        embed.return_value[2, 0] = 0.7
+        weights.return_value = np.array([[0, 0.55, 0.3, 0.1], [0] * 4, [0] * 4])
         for content, done, expected in [
             ("1", False, "ignore"),
             ("1。", True, "ignore"),
@@ -48,7 +150,7 @@ class FollowupTest(unittest.TestCase):
             ("3", True, "ignore"),
         ]:
             model.return_value = {"done": done, "message": {"content": content}}
-            self.assertEqual(followup._classify_followup("原问题", "原回答", "测试"), expected)
+            self.assertEqual(followup.judge_followup("原问题", "原回答", "测试"), expected)
         path, body = model.call_args.args
         self.assertEqual(path, "/api/chat")
         self.assertFalse(body["think"])
