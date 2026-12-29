@@ -9,6 +9,105 @@ const speed = (page: Page) => panel(page).getByRole('slider', { name: '播报语
 const button = (page: Page, name: string) => panel(page).getByRole('button', { name, exact: true })
 const save = (page: Page) => button(page, '保存声音')
 
+test('播报音量 • 自动保存、语音同步、轻声时段和提示音互不覆盖', async ({ page }) => {
+  const endpoint = api + '/output'
+  const headers = { Origin: 'http://127.0.0.1:18436' }
+  const initial = {
+    output_volume: .85, night_whisper_enabled: true, night_whisper_start: '21:00',
+    night_whisper_end: '07:30', night_whisper_scale: .55, notice_chime_enabled: true,
+  }
+  await page.request.put(endpoint, { data: initial, headers })
+  try {
+    await page.goto(settings)
+    const group = panel(page).getByRole('group', { name: '播报音量与提示音' })
+    const level = group.getByRole('slider', { name: '播报音量' })
+    const night = group.getByRole('switch', { name: '夜间轻声' })
+    const cue = group.getByRole('switch', { name: '播报提示音' })
+    await expect(level).toHaveValue('85')
+    await level.fill('60')
+    await expect.poll(async () => (await (await page.request.get(endpoint)).json()).output_volume).toBe(.6)
+    await night.click()
+    await expect(night).toHaveAttribute('aria-checked', 'false')
+    await expect(group).toContainText('自动保存')
+    await cue.click()
+    await expect(cue).toHaveAttribute('aria-checked', 'false')
+    await page.reload()
+    await expect(level).toHaveValue('60')
+    await expect(night).toHaveAttribute('aria-checked', 'false')
+    await expect(cue).toHaveAttribute('aria-checked', 'false')
+    await night.click()
+    await group.getByText('调整时段和比例').click()
+    await group.getByLabel('轻声开始时间').fill('20:30')
+    await group.getByLabel('轻声结束时间').fill('08:00')
+    await group.getByLabel('轻声比例').fill('45')
+    // Simulate an adjustment in the room while editing the night schedule.
+    await page.request.put(endpoint, { data: { output_volume: .72 }, headers })
+    await expect(level).toHaveValue('72')
+    await button(page, '保存轻声设置').click()
+    await expect(group).toContainText('20:30 – 08:00 · 平时的 45%')
+    await expect(level).toHaveValue('72')
+    const chime = page.waitForResponse(r => r.url().endsWith('/api/tts/chime'))
+    await button(page, '本机试听提示音').click()
+    expect((await chime).headers()['content-type']).toBe('audio/wav')
+    await button(page, '恢复默认音量').click()
+    await expect(level).toHaveValue('85')
+    await expect(save(page)).toBeDisabled()
+    for (const width of [320, 375, 540, 800, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 900 })
+      expect(await group.evaluate(el => [...el.querySelectorAll('input, button, div, form')]
+        .every(item => item.scrollWidth <= item.clientWidth + 1 && item.getBoundingClientRect().right <= innerWidth)), String(width)).toBe(true)
+    }
+  } finally {
+    await page.request.put(endpoint, { data: initial, headers })
+  }
+})
+
+test('播报音量 • 写入失败会回到已保存音量并可重试', async ({ page }) => {
+  await page.goto(settings)
+  const level = panel(page).getByRole('slider', { name: '播报音量' })
+  await expect(level).toHaveValue('85')
+  await page.route(api + '/output', route => route.request().method() === 'PUT'
+    ? route.fulfill({ status: 503, json: { error: '暂时无法保存音量' } }) : route.continue())
+  await level.fill('40')
+  await expect(panel(page).getByRole('alert')).toContainText('暂时无法保存音量')
+  await expect(level).toHaveValue('85')
+  await page.unroute(api + '/output')
+  await level.press('ArrowRight')
+  await expect(level).toHaveValue('86')
+  await button(page, '恢复默认音量').click()
+  await expect(level).toHaveValue('85')
+})
+
+test('播报音量 • 连续按键保留最后一次调节，断线恢复后清除同步提示', async ({ page }) => {
+  const endpoint = api + '/output'
+  const level = panel(page).getByRole('slider', { name: '播报音量' })
+  const alert = panel(page).getByRole('alert')
+  await page.goto(settings)
+  await expect(level).toHaveValue('85')
+  let offline = true
+  let release!: () => void
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  await page.route(endpoint, async route => {
+    if (offline) return route.fulfill({ status: 503, json: {} })
+    if (route.request().method() === 'PUT') await blocked
+    await route.continue()
+  })
+  await expect(alert).toContainText('暂时无法同步音量设置')
+  offline = false
+  await expect(alert).toHaveCount(0)
+  try {
+    await level.focus()
+    for (let i = 0; i < 4; i++) await page.keyboard.press('ArrowRight')
+    await expect(level).toHaveValue('89')
+    await expect(level).toBeFocused()
+  } finally {
+    release()
+  }
+  await expect.poll(async () => (await (await page.request.get(endpoint)).json()).output_volume).toBe(.89)
+  await button(page, '恢复默认音量').click()
+  await expect(level).toHaveValue('85')
+})
+
 test('播报声音 • 默认 A，试听不保存，调速后下一次读取生效，恢复默认', async ({ page }) => {
   await page.goto(settings)
   await expect(voice(page, 'A')).toHaveAttribute('aria-pressed', 'true')

@@ -26,6 +26,15 @@ from .school_notice import (
 from .weather import DEFAULT_CITY, DayWeather, WeatherForecast, parse_wind_kmh
 
 DEFAULT_DB_PATH = Path.home() / ".home-agent" / "household.db"
+DEFAULT_OUTPUT_VOLUME = 0.85
+_OUTPUT_DEFAULTS = {
+    "output_volume": str(DEFAULT_OUTPUT_VOLUME),
+    "night_whisper_enabled": "1",
+    "night_whisper_start": "21:00",
+    "night_whisper_end": "07:30",
+    "night_whisper_scale": "0.55",
+    "notice_chime_enabled": "1",
+}
 
 VALID_ROLES = frozenset({"parent", "adult", "child"})
 VALID_SCHEDULE_KINDS = frozenset({"event", "reminder", "todo"})
@@ -391,6 +400,7 @@ class HouseholdStore:
             )
             now = format_iso(local_now())
             defaults = {
+                **_OUTPUT_DEFAULTS,
                 "guest_mode": "0",
                 "quiet_hours_start": "22:00",
                 "quiet_hours_end": "07:00",
@@ -432,7 +442,9 @@ class HouseholdStore:
     # ------------------------------------------------------------------
     def get_state(self) -> dict[str, Any]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT key, value FROM household_state").fetchall()
+            rows = conn.execute(
+                "SELECT key, value FROM household_state WHERE key IN ('guest_mode','quiet_hours_start','quiet_hours_end')"
+            ).fetchall()
         raw = {row["key"]: row["value"] for row in rows}
         now = local_now()
         start = raw.get("quiet_hours_start", "22:00")
@@ -446,7 +458,8 @@ class HouseholdStore:
         }
 
     def set_state_value(self, key: str, value: str) -> None:
-        now = format_iso(local_now())
+        # Even a quick on/off transition must invalidate pre-guest playback.
+        now = local_now().isoformat(timespec="microseconds")
         with self._connect() as conn:
             conn.execute(
                 """
@@ -459,6 +472,81 @@ class HouseholdStore:
     def set_guest_mode(self, enabled: bool) -> dict[str, Any]:
         self.set_state_value("guest_mode", "1" if enabled else "0")
         return self.get_state()
+
+    def replay_scope(self) -> tuple[str, int] | None:
+        """Only non-content metadata, including withdrawals made by another process."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT updated_at, (SELECT count(*) FROM auto_capture_records WHERE status='reverted')
+                   FROM household_state WHERE key='guest_mode' AND value='0'"""
+            ).fetchone()
+        return (row[0], row[1]) if row else None
+
+    @staticmethod
+    def _output_settings(conn: sqlite3.Connection, now: datetime) -> dict[str, Any]:
+        keys = ",".join("?" for _ in _OUTPUT_DEFAULTS)
+        rows = conn.execute(f"SELECT key,value FROM household_state WHERE key IN ({keys})", tuple(_OUTPUT_DEFAULTS))
+        values = {**_OUTPUT_DEFAULTS, **dict(rows)}
+        volume = float(values["output_volume"])
+        scale = float(values["night_whisper_scale"])
+        enabled = values["night_whisper_enabled"] == "1"
+        start, end = values["night_whisper_start"], values["night_whisper_end"]
+        active = enabled and is_in_quiet_hours(now, start, end)
+        return {
+            "output_volume": volume,
+            "night_whisper_enabled": enabled,
+            "night_whisper_start": start,
+            "night_whisper_end": end,
+            "night_whisper_scale": scale,
+            "notice_chime_enabled": values["notice_chime_enabled"] == "1",
+            "night_whisper_active": active,
+            "effective_volume": round(volume * scale, 4) if active else volume,
+        }
+
+    def get_output_settings(self, *, now: datetime | None = None) -> dict[str, Any]:
+        with self._connect() as conn:
+            return self._output_settings(conn, now or local_now())
+
+    def output_gain(self) -> float:
+        """Read once per clip, outside the audio callback and UDP send loop."""
+        try:
+            return self.get_output_settings()["effective_volume"]
+        except (sqlite3.Error, ValueError, OSError):
+            # Keep local speech available without a sudden jump to full volume.
+            return 0.1
+
+    def update_output_settings(self, changes: dict, *, step: int = 0) -> dict[str, Any]:
+        """Patch only the requested controls. Serialize relative voice steps with slider writes."""
+        if (not isinstance(changes, dict) or changes.keys() - _OUTPUT_DEFAULTS.keys()
+                or (not changes and not step) or (step and changes) or step not in (-1, 0, 1)):
+            raise ValueError("请提供有效的音量或提示音设置。")
+        updates = {}
+        for key, value in changes.items():
+            if key.endswith("_enabled"):
+                if type(value) is not bool:
+                    raise ValueError("请提供有效的开关状态。")
+                updates[key] = "1" if value else "0"
+            elif key in ("night_whisper_start", "night_whisper_end"):
+                updates[key] = self._validate_hhmm(value)
+            else:
+                if type(value) not in (float, int) or not 0.2 <= value <= 1 or round(value, 2) != value:
+                    raise ValueError("音量和轻声比例需在 20% 到 100% 之间，按整数百分比设置。")
+                updates[key] = str(value)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = local_now()
+            if step:
+                current = self._output_settings(conn, now)["output_volume"]
+                updates["output_volume"] = str(max(0.2, min(1.0, round(current + step * 0.1, 2))))
+            conn.executemany(
+                """INSERT INTO household_state(key,value,updated_at) VALUES (?,?,?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                [(key, value, format_iso(now)) for key, value in updates.items()],
+            )
+            result = self._output_settings(conn, now)
+            if result["night_whisper_start"] == result["night_whisper_end"]:
+                raise ValueError("轻声开始和结束时间不能相同。")
+            return result
 
     # ------------------------------------------------------------------
     # 1. Family Members

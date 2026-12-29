@@ -173,9 +173,10 @@ class ResidentPlayer:
 
     _FRESH_S = .22  # PairedLink.send and the array reject stale audio.
 
-    def __init__(self, rx: UdpAudioReceiver, *, synth=None):
+    def __init__(self, rx: UdpAudioReceiver, *, synth=None, gain=None):
         self._rx = rx
         self._synth = synth
+        self._gain = gain
         self._lock = threading.Lock()
         self._session = self._rate = self._cancel = None
         self._turn = self.generation = 0
@@ -289,6 +290,8 @@ class ResidentPlayer:
                 raise PlaybackError("invalid_audio")
             # Send mono at the array clock. GPIO44 feeds both stereo slots
             # and the XVF3800 echo reference, independent of the selected mic.
+            if self._gain is not None:
+                samples = samples * self._gain()
             pcm = np.rint(np.clip(samples, -1, 1) * 32767).astype("<i2")
             blocks = np.pad(pcm, (0, -pcm.size % FRAMES)).reshape(-1, FRAMES)
             if not pcm.any():

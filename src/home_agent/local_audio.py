@@ -372,8 +372,9 @@ class AudioInputMux:
 class MacPlayer:
     """Direct local macOS audio output with immediate cancellation and first-output timing."""
 
-    def __init__(self, *, synth=None, sd_mod=None):
+    def __init__(self, *, synth=None, sd_mod=None, gain=None):
         self._synth = synth
+        self._gain = gain
         self._sd_mod = sd_mod
         self._lock = threading.Lock()
         self._device_pref = ""
@@ -469,6 +470,8 @@ class MacPlayer:
             samples = np.asarray(samples, dtype=np.float32).reshape(-1)
             if not samples.size or not np.isfinite(samples).all():
                 raise PlaybackError("invalid_audio")
+            if self._gain is not None:
+                samples = samples * self._gain()
             clipped = np.clip(samples, -1.0, 1.0)
             if not np.any(np.abs(clipped) > 1e-5):
                 raise PlaybackError("silent")

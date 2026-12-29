@@ -1,8 +1,8 @@
 """Experience-first resident voice controller backed by standard SuperAgent `homeagent`.
 
 Voice I/O only:
-- Local fast paths (<50 ms): interrupt/stop, 5s pending relay quick-cancel, clock,
-  and local countdown timers.
+- Local fast paths: interrupt/stop, relay quick-cancel, clock, countdown timers,
+  volume controls and explicit playback repeats.
 - Everything else goes straight to the standard `homeagent` SuperAgent instance
   via `HomeVoiceBridge` (protocol 0.2 external connector `home-voice`).
 - Voiceprints act as a non-blocking personalization tag (never rejecting an
@@ -22,26 +22,29 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable
 
 from pypinyin import Style, lazy_pinyin
 
+from .family_notes import FamilyNotes
 from .followup import judge_followup
 from .home_delivery import play_next_room_relay
 from .home_store import HouseholdStore
 from .home_voice_bridge import HomeVoiceBridge, VoiceReply, VoiceTurnStream
 from .local_timer import LocalTimerManager, clock_question, spoken_time
+from .playback_controls import PlaybackCommand, adjust_volume, playback_command
 from .qa_settings import load_wake_names
-from .room_speech import LOCAL_TRANSITIONS, WAKE_ACKNOWLEDGEMENT
+from .room_speech import LOCAL_TRANSITIONS, WAKE_ACKNOWLEDGEMENT, notice_chime
 from .stream_tts import PipelinedSpeaker, clean_for_speech
 from .usb_voice import prepare_tts
 from .wake_turn import DEFAULT_WAKE_NAMES, WakeRequest, WakeTurn
 from .wifi_voice import log_turn_error, play_cue, report_playback_error
 
 FOLLOWUP_SECONDS = 12.0
+REPLAY_SECONDS = 180.0
 LOCAL_TRANSITION_DELAY = 1.5
 _STOP_WORDS = frozenset({
     "停", "停止", "停一下", "暂停", "别说了", "不用说了", "不要说了",
@@ -123,6 +126,14 @@ class _Candidate:
     speech_end_at: float
 
 
+@dataclass(frozen=True)
+class _LastReply:
+    text: str = field(repr=False)
+    expires: float
+    generation: int
+    scope: tuple
+
+
 @dataclass
 class _VoiceTurn:
     request: WakeRequest
@@ -133,6 +144,8 @@ class _VoiceTurn:
     speaker_name: str
     speaker_role: str
     local_reply: str | None = None
+    control: PlaybackCommand | None = None
+    replay_scope: tuple | None = None
     wake_ack: bool = False
     cue_warning: str = ""
     answer_start: float | None = None
@@ -163,6 +176,8 @@ class StandardVoiceWake:
         self.player = player
         self.gate = gate
         self.store = store
+        self.family_notes = FamilyNotes()
+        self.last_final_reply: _LastReply | None = None
         self.bridge = bridge
         self.path = path
         self.warmup = warmup
@@ -203,7 +218,7 @@ class StandardVoiceWake:
         self.identity = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wake-identity")
         self.timers = LocalTimerManager(on_fire=self._on_timer_fired)
 
-        self._announce_queue: deque[str] = deque(maxlen=8)
+        self._announce_queue: deque[tuple[str, bool, bool]] = deque(maxlen=8)
         self.worker = threading.Thread(target=self._serve, name="standard-wake", daemon=True)
         self.worker.start()
 
@@ -271,10 +286,13 @@ class StandardVoiceWake:
             self._cancel_locked(reason)
             self.echo = None
             self.spoken_words = ""
+            self.last_final_reply = None
 
     def interrupt_for_mode(self, mode: str) -> None:
         if mode == "guest":
-            self.cancel_turn("切换到访客模式，已中断")
+            with self.lock:
+                self._announce_queue.clear()
+                self.reset("切换到访客模式，已中断")
         else:
             self.interrupt_announcement()
 
@@ -440,6 +458,7 @@ class StandardVoiceWake:
             }
             raise RuntimeError(mapping.get(err) or str(res.get("text") or "重置会话失败，请稍后重试。"))
         with self.lock:
+            self.last_final_reply = None
             if previous is not None and (previous is self._followup or previous is self._tail_turn):
                 self._close_followup_locked()
                 self._cancel_tail_locked()
@@ -468,32 +487,34 @@ class StandardVoiceWake:
     # Proactive announcements (local timer, WeChat fallback, SuperAgent send)
     # ------------------------------------------------------------------
     def _on_timer_fired(self, message: str) -> None:
-        self.enqueue_announcement(message, ignore_quiet_hours=True)
+        self.enqueue_announcement(message, ignore_quiet_hours=True, chime=False)
 
-    def enqueue_announcement(self, text: str, *, ignore_quiet_hours: bool = False) -> None:
+    def _can_announce(self, ignore_quiet_hours: bool) -> bool:
+        try:
+            state = self.store.get_state()
+            return not state["guest_mode"] and (ignore_quiet_hours or not state["in_quiet_hours"])
+        except (sqlite3.Error, OSError, RuntimeError):
+            return False
+
+    def enqueue_announcement(self, text: str, *, ignore_quiet_hours: bool = False, chime: bool = True) -> bool:
         clean = clean_for_speech(text)
-        if not clean:
-            return
-        if not ignore_quiet_hours:
-            try:
-                state = self.store.get_state()
-                if state.get("guest_mode") or state.get("in_quiet_hours"):
-                    return
-            except Exception:
-                pass
+        if not clean or not self._can_announce(ignore_quiet_hours):
+            return False
         with self.lock:
-            self._announce_queue.append(clean)
+            self._announce_queue.append((clean, ignore_quiet_hours, chime))
             self.lock.notify_all()
+        return True
 
     def _play_relay(self, text: str) -> str | None:
         generation = self.player.generation
         output = "Mac 当前输出" if getattr(self.player, "mode", None) == "mac" else "客厅音箱"
         return self.announce(output, text, expected_generation=generation)
 
-    def announce(self, key, body: str, epoch=None, *, expected_generation=None):
+    def announce(self, key, body: str, epoch=None, *, expected_generation=None,
+                 ignore_quiet_hours: bool = False, chime: bool = True):
         """Play a proactive announcement immediately if the speaker is idle."""
         clean = clean_for_speech(body)
-        if not clean:
+        if not clean or not self._can_announce(ignore_quiet_hours):
             return None
         with self.lock:
             if (not self.enabled or not self.prepared or not self.player.ready or self.stopping
@@ -511,7 +532,18 @@ class StandardVoiceWake:
             self.echo = (_echo_token(words), float("inf"))
             self.spoken_words = words
         try:
-            ok = self.speaker.speak_text(clean, cancel, generation=generation)
+            if (chime and callable(getattr(self.player, "play_pcm", None))
+                    and self.store.get_output_settings()["notice_chime_enabled"]):
+                rate = self.player.output_rate()
+                if not self.player.play_pcm(notice_chime(rate), rate, cancel, generation=generation):
+                    return None
+                if (cancel.is_set() or (epoch is not None and epoch.is_set())
+                        or generation != self.player.generation or not self._can_announce(ignore_quiet_hours)):
+                    return None
+            ok = self.speaker.speak_text(
+                clean, cancel, generation=generation,
+                can_play=lambda: (epoch is None or not epoch.is_set()) and self._can_announce(ignore_quiet_hours),
+            )
             if ok and not cancel.is_set() and (epoch is None or not epoch.is_set()):
                 return key
             return None
@@ -652,7 +684,17 @@ class StandardVoiceWake:
                 # At most one running check and the latest pending snippet.
                 if self._checking is not None:
                     self._checking.cancel()
-                self._checking = self.checks.submit(self._check_followup, item, item.answer, candidate)
+                control = playback_command(candidate.text, volume_context=bool(item.control and item.control.action != "repeat"))
+                if control:
+                    # Let an in-progress answer finish before repeating it. A volume
+                    # request can interrupt loud speech without waiting on a model.
+                    if control.action == "repeat" and (self.current or self._announcement):
+                        item.deferred = candidate
+                    else:
+                        self._cancel_locked("收到播放指令")
+                        self._submit_question_locked(candidate, candidate.text, speaker, control=control)
+                    return True
+                self._checking = self.checks.submit(self._check_followup, item, item.answer[-500:], candidate)
                 return True
 
             # 4. Standard wake-word handling (supports both "麦克，xxx" and "麦克" + next sentence)
@@ -742,6 +784,7 @@ class StandardVoiceWake:
         *,
         request: WakeRequest | None = None,
         allow_local_transition: bool = True,
+        control: PlaybackCommand | None = None,
     ) -> None:
         sid, sname, srole = self._resolve_speaker(speaker)
         req = request or WakeRequest(question=question, speaker=sid, cancelled=threading.Event())
@@ -750,10 +793,13 @@ class StandardVoiceWake:
 
         # Check fast local paths before sending to standard homeagent
         local_reply: str | None = None
-        if clock_question(question):
-            local_reply = spoken_time(dt.datetime.now().astimezone())
-        else:
-            local_reply = self.timers.handle_utterance(question)
+        control = control or playback_command(question, volume_context=request is not None)
+        if control is None:
+            self.last_final_reply = None
+            if clock_question(question):
+                local_reply = spoken_time(dt.datetime.now().astimezone())
+            else:
+                local_reply = self.timers.handle_utterance(question)
 
         if self.stats is not None:
             self.stats.record_wake()
@@ -766,6 +812,7 @@ class StandardVoiceWake:
             speaker_name=sname,
             speaker_role=srole,
             local_reply=local_reply,
+            control=control,
             allow_local_transition=allow_local_transition,
         )
         self.lock.notify_all()
@@ -801,12 +848,24 @@ class StandardVoiceWake:
             if not interim:
                 if item.answer_start is None:
                     item.answer_start = interval[0]
-                item.answer = (item.answer + clean)[-500:]
+                elif not item.control:
+                    # A new segment makes the earlier reply incomplete until
+                    # this one finishes too, including late stream segments.
+                    self.last_final_reply = None
+                item.answer += clean
+                if len(item.answer) > 4096:
+                    # Never repeat a truncated tail or retain unbounded stream text.
+                    item.replay_scope = None
+                    item.answer = item.answer[-500:]
             words = _words(clean)
             self.echo = (_echo_token(words), float("inf"))
             self.spoken_words = (self.spoken_words + words)[-400:]
         try:
-            return self.speaker.speak_text(clean, tail or item.request.cancelled, generation=item.generation)
+            can_play = None
+            if item.control and item.control.action == "repeat" and item.replay_scope is not None:
+                can_play = lambda: self._current_replay(item) is not None
+            return self.speaker.speak_text(clean, tail or item.request.cancelled,
+                                           generation=item.generation, can_play=can_play)
         finally:
             with self.lock:
                 interval[1] = time.monotonic() + 0.5
@@ -846,6 +905,10 @@ class StandardVoiceWake:
         if (not self.enabled or self.stopping or item.epoch.is_set() or item.request.cancelled.is_set()
                 or self.player.generation != item.generation):
             return
+        if not item.control and item.replay_scope is not None and item.answer:
+            self.last_final_reply = _LastReply(
+                item.answer, time.monotonic() + REPLAY_SECONDS, item.generation, item.replay_scope
+            )
         self._followup = item
         self._followup_until = time.monotonic() + FOLLOWUP_SECONDS
         item.epoch.followup_until = self._followup_until
@@ -944,12 +1007,45 @@ class StandardVoiceWake:
                     self.current = None
                     self.lock.notify_all()
 
+    def _replay_scope(self) -> tuple | None:
+        """A replay is a playback control, never a fallback for a new question."""
+        try:
+            room = self.store.replay_scope()
+            if room is None:
+                return None
+            return room, self.family_notes.mutation_stamp(), self.bridge.playback_session()
+        except (OSError, sqlite3.Error, RuntimeError):
+            return None
+
+    def _current_replay(self, item: _VoiceTurn) -> _LastReply | None:
+        scope = self._replay_scope()
+        with self.lock:
+            last = self.last_final_reply
+            if (last and last.scope == scope and last.generation == item.generation
+                    and time.monotonic() < last.expires):
+                return last
+            self.last_final_reply = None
+        return None
+
     def _answer(self, item: _VoiceTurn) -> None:
         status: str | None = None
         answered = False
         try:
+            if item.control and item.control.action != "repeat":
+                if not self._valid(item):
+                    return
+                try:
+                    item.local_reply = adjust_volume(self.store, item.control)
+                except (sqlite3.Error, OSError, ValueError):
+                    item.local_reply = "音量设置暂时不可用，请稍后再试。"
             if not self._play_cue(item):
                 return
+            if not item.control:
+                item.replay_scope = self._replay_scope()
+            elif item.control.action == "repeat":
+                last = self._current_replay(item)
+                item.replay_scope = last.scope if last else None
+                item.local_reply = last.text if last else "暂时没有可以复述的回答。"
             if item.local_reply is not None:
                 if self._speak_segment(item, item.local_reply):
                     status = "本地快指令已回答"
@@ -1047,6 +1143,8 @@ class StandardVoiceWake:
                             timeout=0.5,
                         )
                         self._in_followup_locked()
+                        if self.last_final_reply and time.monotonic() >= self.last_final_reply.expires:
+                            self.last_final_reply = None
                         if self.echo and time.monotonic() >= self.echo[1]:
                             self.echo = None
                         if self.queued is not None:
@@ -1061,10 +1159,11 @@ class StandardVoiceWake:
                         # A dropped announcement is not a failed TTS warmup.
                         # Keep listening and never retry audio after a disconnect.
                         try:
-                            if self.announce("queued", announcement):
+                            text, ignore_quiet_hours, chime = announcement
+                            if self.announce("queued", text, ignore_quiet_hours=ignore_quiet_hours, chime=chime):
                                 print(f"[wake] stage=announcement result=played at={time.strftime('%H:%M:%S')}",
                                       flush=True)
-                        except (RuntimeError, OSError) as exc:
+                        except (RuntimeError, OSError, sqlite3.Error) as exc:
                             report_playback_error("announcement", exc)
                     elif not token.is_set() and self.current is None and self._announcement is None:
                         try:

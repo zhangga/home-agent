@@ -89,6 +89,8 @@ class FakeSoundDevice:
             buf = np.zeros((kwargs["blocksize"], kwargs["channels"]), dtype=np.float32)
             while not stream.closed and not stream.aborted and not stream.stopped:
                 kwargs["callback"](buf, kwargs["blocksize"], None, 0)
+                if not hasattr(stream, "first_block"):
+                    stream.first_block = buf.copy()
                 time.sleep(0.002)
 
         orig_start = stream.start
@@ -122,6 +124,20 @@ class FakeArrayRx:
 
 
 class LocalAudioTests(unittest.TestCase):
+    def test_mac_gain_is_applied_once_to_each_clip_without_modifying_the_source(self):
+        sd = FakeSoundDevice()
+        source = np.full(320, 0.4, np.float32)
+        gain = Mock(side_effect=[0.5, 0.25, 0.2])
+        player = MacPlayer(synth=lambda *_: source, sd_mod=sd, gain=gain)
+        self.assertTrue(player.speak("测试", threading.Event()))
+        self.assertTrue(player.play_pcm(source, 44100, threading.Event()))
+        self.assertTrue(player.acknowledge(threading.Event()))
+        np.testing.assert_allclose(sd.output_streams[0].first_block[:320], 0.2)
+        np.testing.assert_allclose(sd.output_streams[1].first_block[:320], 0.1)
+        self.assertLessEqual(np.abs(sd.output_streams[2].first_block).max(), 0.02)
+        np.testing.assert_allclose(source, 0.4)
+        self.assertEqual(gain.call_count, 3)
+
     def test_device_enumeration_includes_default_and_named_devices(self):
         sd = FakeSoundDevice()
         inputs, outputs = list_audio_devices(sd)

@@ -91,6 +91,7 @@ class HomeVoiceBridge:
         self._sock: socket.socket | None = None
         self._connected = False
         self._ready = False
+        self._connection_id = 0
         self._stopping = threading.Event()
         self._turns: dict[str, VoiceTurnStream] = {}
         self._control_waiters: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
@@ -105,6 +106,11 @@ class HomeVoiceBridge:
     def cached_session(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._session_info)
+
+    def playback_session(self) -> tuple[int, bool, int | None]:
+        """A completed reply cannot be replayed across disconnects or session resets."""
+        with self._lock:
+            return self._connection_id, self._connected and self._ready, self._session_info.get("reset_count")
 
     def start(self) -> None:
         with self._lock:
@@ -151,6 +157,7 @@ class HomeVoiceBridge:
                 with self._lock:
                     self._sock = sock
                     self._connected = True
+                    self._connection_id += 1
                 with sock.makefile("r", encoding="utf-8", errors="replace") as reader:
                     for raw in reader:
                         if self._stopping.is_set():

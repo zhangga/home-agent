@@ -4,6 +4,7 @@ import json
 import socket
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from home_agent.admin_web import create_app, phone_app, start_admin
+from home_agent.home_store import HouseholdStore
 
 
 ORIGIN = "http://127.0.0.1:8765"
@@ -18,6 +20,45 @@ LIVE = "ws://127.0.0.1:8765/api/live"
 
 
 class AdminWebTests(unittest.TestCase):
+    def test_output_settings_persist_and_whisper_is_independent_of_quiet_hours(self):
+        store = HouseholdStore(self.dist.parent / "home.db")
+        api = "/api/tts/output"
+        with TestClient(create_app(self.runtime, store=store), base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+            data = client.get(api).json()
+            self.assertEqual(data["output_volume"], 0.85)
+            self.assertTrue(data["notice_chime_enabled"])
+            self.assertTrue(data["night_whisper_enabled"])
+            for h, m, active in [(20, 59, False), (21, 0, True), (0, 0, True), (7, 29, True), (7, 30, False)]:
+                settings = store.get_output_settings(now=datetime(2026, 1, 1, h, m))
+                self.assertEqual(settings["night_whisper_active"], active)
+                self.assertEqual(settings["effective_volume"], 0.4675 if active else 0.85)
+            patch_data = {"output_volume": .6, "night_whisper_start": "12:00", "night_whisper_end": "13:00",
+                          "night_whisper_scale": .4, "notice_chime_enabled": False}
+            self.assertEqual(client.put(api, json=patch_data).status_code, 200)
+            with patch("home_agent.home_store.local_now", return_value=datetime(2026, 1, 1, 12, 30).astimezone()):
+                restarted = HouseholdStore(store.db_path)
+                self.assertEqual(restarted.output_gain(), .24)
+                self.assertFalse(restarted.get_state()["in_quiet_hours"])
+                self.assertFalse(restarted.get_output_settings()["notice_chime_enabled"])
+                self.assertEqual(restarted.update_output_settings({}, step=1)["output_volume"], .7)
+                self.assertEqual(client.get(api).json()["effective_volume"], .28)
+                self.assertEqual(client.put(api, json={"night_whisper_enabled": False}).json()["effective_volume"], .7)
+                self.assertEqual(restarted.output_gain(), .7)
+
+    def test_output_rejects_invalid_and_partial_updates(self):
+        store = HouseholdStore(self.dist.parent / "home.db")
+        api = "/api/tts/output"
+        with TestClient(create_app(self.runtime, store=store), base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
+            for data in ([], {}, {"output_volume": True}, {"output_volume": .19}, {"output_volume": 1.1},
+                         {"output_volume": .555}, {"output_volume": "0.5"}, {"night_whisper_scale": 0},
+                         {"night_whisper_enabled": 1}, {"notice_chime_enabled": "false"}, {"guest_mode": True},
+                         {"night_whisper_start": "24:00"}, {"output_volume": .7, "night_whisper_start": "07:30"}):
+                with self.subTest(data=data):
+                    self.assertEqual(client.put(api, json=data).status_code, 400)
+                    self.assertEqual(store.get_output_settings()["output_volume"], .85)
+            self.assertEqual(client.put(api, json={"output_volume": .5}, headers={"origin": "null"}).status_code, 403)
+            self.assertEqual(self.client.get(api).status_code, 503)
+
     def setUp(self):
         self.runtime = Mock()
         self.runtime.snapshot.return_value = {"mode": "test"}
@@ -263,10 +304,11 @@ class AdminWebTests(unittest.TestCase):
         with TestClient(phone_app(session, 8766), base_url=origin, headers={"Origin": origin}) as phone:
             self.assertEqual(phone.get("/api/household/notes").status_code, 404)
             self.assertEqual(phone.delete("/api/household/notes/" + "a" * 32).status_code, 404)
+            self.assertEqual(phone.get("/api/tts/output").status_code, 404)
+            self.assertEqual(phone.put("/api/tts/output", json={"output_volume": .4}).status_code, 404)
+            self.assertEqual(phone.get("/api/tts/chime").status_code, 404)
 
     def test_household_api_crud_and_guest_mode(self):
-        from home_agent.home_store import HouseholdStore
-
         with tempfile.TemporaryDirectory() as tmp:
             store = HouseholdStore(Path(tmp) / "household.db")
             app = create_app(self.runtime, dist=self.dist, store=store, ovsa_dir=Path(tmp))
@@ -280,6 +322,7 @@ class AdminWebTests(unittest.TestCase):
                     client.post("/api/household/guest-mode", json={"enabled": True}, headers=headers).json()["guest_mode"],
                     True,
                 )
+                self.runtime.resident.interrupt_for_mode.assert_called_once_with("guest")
                 self.assertEqual(
                     client.post("/api/household/items", json={"item_name": "车钥匙", "location": "玄关"}, headers=headers).status_code,
                     200,

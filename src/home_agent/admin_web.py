@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import threading
 from contextlib import suppress
 from pathlib import Path
@@ -229,6 +230,24 @@ def _household_routes(
             raise RuntimeError("家庭事实库尚未启用。")
         return store
 
+    @app.api_route("/api/tts/output", methods=["GET", "PUT"])
+    async def speech_output(request: Request):
+        try:
+            if request.method == "GET":
+                return await asyncio.to_thread(need_store().get_output_settings)
+            body = await _payload(request)
+            return await asyncio.to_thread(need_store().update_output_settings, body)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except (RuntimeError, OSError, sqlite3.Error):
+            return JSONResponse({"error": "暂时无法读取或保存音量设置。"}, status_code=503)
+
+    @app.get("/api/tts/chime")
+    def preview_chime():
+        from .room_speech import notice_chime, preview_wav
+
+        return Response(preview_wav(notice_chime(16000)), media_type="audio/wav")
+
     @app.get("/api/household")
     async def household_get():
         try:
@@ -274,7 +293,11 @@ def _household_routes(
         if body is None or type(body.get("enabled")) is not bool:
             return JSONResponse({"error": "请传入 enabled 布尔值。"}, status_code=400)
         try:
-            return await asyncio.to_thread(need_store().set_guest_mode, body["enabled"])
+            state = await asyncio.to_thread(need_store().set_guest_mode, body["enabled"])
+            resident = getattr(runtime, "resident", None)
+            if state["guest_mode"] and resident is not None:
+                await asyncio.to_thread(resident.interrupt_for_mode, "guest")
+            return state
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=503)
 

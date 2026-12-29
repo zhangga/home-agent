@@ -168,6 +168,20 @@ class FamilyNotes:
         self.ovsa_dir = family_directory(ovsa_dir)
         self._owner = threading.local()
 
+    def mutation_stamp(self) -> int:
+        """Invalidate short-lived speaker playback across local writers without copying notes."""
+        try:
+            fd = os.open(self.ovsa_dir / ".family-notes.lock", os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return 0
+        try:
+            # A writer between validation and confirmation makes replay unsafe.
+            # Never hold up speech or a withdrawal while waiting for this lock.
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return os.fstat(fd).st_mtime_ns
+        finally:
+            os.close(fd)
+
     @contextmanager
     def mutation(self):
         """Serialize local MCP, admin and migration writes. No memory is kept in the lock."""
@@ -179,7 +193,11 @@ class FamilyNotes:
         except OSError:
             raise RuntimeError("无法锁定家庭 OpenViking 资料，请检查实例目录。") from None
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                os.utime(fd)
+            except OSError:
+                raise RuntimeError("无法锁定家庭 OpenViking 资料，请检查实例目录。") from None
             self._owner.pid = os.getpid()
             yield
         finally:

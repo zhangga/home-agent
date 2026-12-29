@@ -11,18 +11,20 @@ import tempfile
 import threading
 import time
 import unittest
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
 
 from home_agent.capture_stats import CaptureStats
+from home_agent.family_notes import FamilyNotes
 from home_agent.home_mcp_setup import setup_mike_instance
 from home_agent.home_store import HouseholdStore
 from home_agent.home_voice_bridge import HomeVoiceBridge
 from home_agent.home_voice_connector import PROTOCOL_VERSION, SessionResetPolicy, VoiceConnectorBridge
 from home_agent.local_timer import LocalTimerManager, parse_duration_seconds
+from home_agent.playback_controls import playback_command
 from home_agent.room_speech import LOCAL_TRANSITIONS
 from home_agent.speaker_match import Match
 from home_agent.standard_wake import StandardVoiceWake
@@ -123,6 +125,7 @@ class SpokenTransitionTest(unittest.TestCase):
             self.player, _FakeGate(), HouseholdStore(self.root / "home.db"), self.bridge, flag,
             warmup=lambda: None,
         )
+        self.wake.family_notes = FamilyNotes(self.root)
         self.addCleanup(self.wake.close)
         self.wait_for(lambda: self.bridge.connected and self.wake.prepared)
 
@@ -167,6 +170,208 @@ class SpokenTransitionTest(unittest.TestCase):
     def say(self, text, speaker=None):
         self.assertTrue(self.wake.consume(_FakeJob(speech_end_at=time.monotonic()), text, speaker))
         self.wake.checks.submit(lambda: None).result(timeout=1)
+
+    def say_and_wait(self, text):
+        count = len(self.player.spoken)
+        self.say(text)
+        self.wait_for(lambda: len(self.player.spoken) > count and self.wake.current is None)
+        return self.player.spoken[-1]
+
+    def test_volume_control_uses_the_same_output_settings_without_model_or_followup_judge(self):
+        self.wake.judge = Mock(return_value="ignore")
+        store = self.wake.store
+        store.update_output_settings({"night_whisper_enabled": False})
+        for phrase, target in (("麦克，声音小一点", .75), ("再小一点", .65), ("把音量调大", .75),
+                               ("大声点", .85), ("音量调到 60%。", .6),
+                               ("把音量调到百分之二十五", .25), ("小声一点", .2), ("音量调到一百", 1),
+                               ("声音大一点", 1), ("恢复默认音量", .85), ("现在音量是多少？", .85)):
+            with self.subTest(phrase=phrase):
+                self.assertIn(f"百分之{round(target * 100)}", self.say_and_wait(phrase))
+                self.assertEqual(store.output_gain(), target)
+        self.assertIn("二十", self.say_and_wait("音量调到5%"))
+        self.assertEqual(store.output_gain(), .85)
+        self.assertFalse(self.events.getvalue())
+        self.wake.judge.assert_not_called()
+        self.say("麦克，把电视音量调到百分之六十")
+        self.wait_for(lambda: "电视音量" in self.events.getvalue())
+        self.assertEqual(store.output_gain(), .85)
+
+    def test_repeat_replays_only_the_completed_answer_including_late_segments(self):
+        self.wake.judge = Mock(return_value="ignore")
+        self.ask()
+        self.reply("我查查。", interim=True)
+        self.reply("明天晴。")
+        self.wait_for(lambda: self.wake.last_final_reply)
+        self.reply("少云。")
+        self.wait_for(lambda: self.wake.last_final_reply and self.wake.last_final_reply.text == "明天晴。少云。")
+        expiry = self.wake.last_final_reply.expires
+        self.assertEqual(self.say_and_wait("刚才没听清，再说一遍"), "明天晴。少云。")
+        self.say_and_wait("小声一点")
+        self.assertEqual(self.say_and_wait("麦克"), "我在。")
+        self.assertEqual(self.say_and_wait("重复一下"), "明天晴。少云。")
+        self.assertEqual(self.wake.last_final_reply.expires, expiry)
+        self.assertEqual(len(self.events.getvalue().splitlines()), 1)
+        self.wake.judge.assert_not_called()
+        self.assertNotIn("明天晴", json.dumps(self.wake.snapshot(False), ensure_ascii=False))
+
+    def test_failed_late_segment_invalidates_partial_replay(self):
+        self.ask()
+        self.reply("有两件事情。")
+        self.wait_for(lambda: self.wake.last_final_reply)
+        with patch.object(self.player, "speak", return_value=False) as failed:
+            self.reply("第二件没有播完。")
+            self.wait_for(lambda: failed.called and self.wake._announcement is None)
+        self.assertIn("没有", self.say_and_wait("麦克，再说一遍"))
+        self.assertEqual(len(self.events.getvalue().splitlines()), 1)
+
+    def test_repeat_is_local_and_does_not_execute_an_action_twice_or_replay_notices(self):
+        self.assertIn("没有", self.say_and_wait("麦克，再说一遍"))
+        confirmation = self.say_and_wait("麦克，5分钟后提醒我关火")
+        self.assertEqual(self.wake.timers.active_count(), 1)
+        self.assertTrue(self.wake.announce("test", "今天有美术课。", ignore_quiet_hours=True))
+        self.assertEqual(self.say_and_wait("麦克，再说一遍"), confirmation)
+        self.assertEqual(self.wake.timers.active_count(), 1)
+        self.assertFalse(self.events.getvalue())
+
+    def test_repeat_expires_and_cannot_cross_guest_toggle_device_reset_or_notes_write(self):
+        store = HouseholdStore(self.wake.store.db_path)
+        for change in ("guest", "guest_toggle", "device", "reset", "notes", "expired", "unavailable"):
+            with self.subTest(change=change):
+                self.say_and_wait("麦克，几点了")
+                self.assertIsNotNone(self.wake.last_final_reply)
+                if change == "guest":
+                    store.set_guest_mode(True)
+                elif change == "guest_toggle":
+                    store.set_guest_mode(True)
+                    store.set_guest_mode(False)
+                elif change == "device":
+                    self.player.generation += 1
+                elif change == "reset":
+                    self.wake.reset()
+                elif change == "notes":
+                    with FamilyNotes(self.root).mutation():
+                        pass
+                elif change == "expired":
+                    with patch("home_agent.standard_wake.REPLAY_SECONDS", .01):
+                        self.say_and_wait("麦克，几点了")
+                        time.sleep(.02)
+                elif change == "unavailable":
+                    self.enterContext(patch.object(self.wake.store, "replay_scope", side_effect=sqlite3.OperationalError()))
+                self.assertIn("没有", self.say_and_wait("麦克，没听清"))
+                self.assertIsNone(self.wake.last_final_reply)
+                store.set_guest_mode(False)
+        self.assertFalse(self.events.getvalue())
+
+    def test_stopped_or_failed_answer_is_not_repeatable(self):
+        self.ask()
+        self.reply("稍等。", interim=True)
+        self.wait_for(lambda: self.player.spoken)
+        self.say("停")
+        self.assertIn("没有", self.say_and_wait("麦克，再说一遍"))
+        with patch.object(self.player, "speak", return_value=False):
+            self.say("麦克，几点了")
+            self.wait_for(lambda: self.wake.current is None)
+        self.assertIn("没有", self.say_and_wait("麦克，再说一遍"))
+
+    def test_family_withdrawal_invalidates_replay_and_never_persists_the_answer(self):
+        from family_ov_fixture import FamilyOV
+
+        ov = FamilyOV(self, self.root)
+        note = {"category": "general", "title": "车库", "content": "车库的备用钥匙挂在壁橱里。"}
+        note_id, = ov.notes.save([note], added_by="家人", source="weixin")
+        self.ask()
+        self.reply(note["content"])
+        self.wait_for(lambda: self.wake.last_final_reply)
+        self.assertEqual(self.say_and_wait("麦克，再说一遍"), note["content"])
+        current = ov.notes.get(note_id)
+        self.assertTrue(ov.notes.delete(note_id, revision=current["revision"]))
+        self.assertIn("没有", self.say_and_wait("麦克，再说一遍"))
+        self.assertEqual(len(self.events.getvalue().splitlines()), 1)
+        with self.wake.store._connect() as conn:
+            self.assertNotIn(note["content"], "".join(conn.iterdump()))
+
+    def test_replay_privacy_is_checked_again_after_audio_synthesis(self):
+        self.ask()
+        self.reply("这是临时测试的回答。")
+        self.wait_for(lambda: self.wake.last_final_reply)
+
+        def synth(text, rate, cancelled):
+            self.wake.store.set_guest_mode(True)
+            return np.full(320, .4, dtype=np.float32)
+
+        self.wake.speaker.synth = synth
+        self.say("麦克，再说一遍")
+        self.wait_for(lambda: self.wake.current is None)
+        self.assertEqual(self.player.spoken, ["这是临时测试的回答。"])
+        self.assertFalse(self.player.pcm_chunks)
+
+    def test_replay_expires_during_synthesis(self):
+        self.say_and_wait("麦克，几点了")
+
+        def synth(text, rate, cancelled):
+            with self.wake.lock:
+                self.wake.last_final_reply = replace(self.wake.last_final_reply, expires=0)
+            return np.full(320, .4, dtype=np.float32)
+
+        self.wake.speaker.synth = synth
+        self.say("麦克，再说一遍")
+        self.wait_for(lambda: self.wake.current is None and self.wake.last_final_reply is None)
+        self.assertFalse(self.player.pcm_chunks)
+
+    def test_concurrent_family_write_does_not_block_voice_or_allow_replay(self):
+        with FamilyNotes(self.root).mutation():
+            self.assertTrue(self.say_and_wait("麦克，几点了"))
+            self.assertIsNone(self.wake.last_final_reply)
+        self.assertIn("没有", self.say_and_wait("麦克，再说一遍"))
+        self.say_and_wait("麦克，几点了")
+        self.assertIsNotNone(self.wake.last_final_reply)
+
+    def test_replay_inside_a_reply_waits_for_success_instead_of_interrupting(self):
+        started, finish = threading.Event(), threading.Event()
+        original = self.player.speak
+
+        def slow(text, cancel, **kwargs):
+            started.set()
+            finish.wait(1)
+            return original(text, cancel, **kwargs)
+
+        self.player.speak = slow
+        self.ask()
+        self.reply("明天有小雨。")
+        self.assertTrue(started.wait(1))
+        self.say("再说一遍")
+        finish.set()
+        self.wait_for(lambda: len(self.player.spoken) == 2)
+        self.assertEqual(self.player.spoken, ["明天有小雨。"] * 2)
+        self.assertEqual(len(self.events.getvalue().splitlines()), 1)
+
+    def test_stop_during_chime_never_speaks_or_confirms_the_message(self):
+        def interrupt(samples, rate, cancel, **kwargs):
+            self.wake.interrupt_announcement()
+            return True
+
+        with patch.object(self.player, "play_pcm", side_effect=interrupt):
+            self.assertIsNone(self.wake.announce("room", "测试传话。", ignore_quiet_hours=True))
+        self.assertFalse(self.player.spoken)
+        self.assertEqual(self.player.stopped, 1)
+
+    def test_chime_plays_once_before_body_and_rechecks_guest_mode_before_speaking(self):
+        self.wake.store.set_state_value("quiet_hours_start", "07:00")
+        order = []
+        with patch.object(self.player, "play_pcm", side_effect=lambda *a, **kw: order.append("chime") or True), \
+                patch.object(self.player, "speak", side_effect=lambda text, *a, **kw: order.append(text) or True):
+            self.assertEqual(self.wake.announce("room", "这是第一句话。这是第二句话。"), "room")
+            self.assertEqual(order, ["chime", "这是第一句话。", "这是第二句话。"])
+            self.wake.store.update_output_settings({"notice_chime_enabled": False})
+            self.assertEqual(self.wake.announce("room", "不用提示音。"), "room")
+            self.assertEqual(order[3:], ["不用提示音。"])
+        self.wake.store.update_output_settings({"notice_chime_enabled": True})
+        with patch.object(self.player, "play_pcm", side_effect=lambda *a, **kw: self.wake.store.set_guest_mode(True)):
+            self.assertIsNone(self.wake.announce("room", "不能播的内容"))
+        self.assertFalse(self.player.spoken)
+        self.assertIsNone(self.wake.announce("room", "访客模式下不播"))
+        self.assertFalse(self.wake.enqueue_announcement("访客模式下不播", ignore_quiet_hours=True))
+        self.assertFalse(self.player.pcm_chunks)
 
     def test_name_only_answers_locally_then_takes_a_new_question_without_judging(self):
         self.wake.judge = Mock(return_value="ignore")
@@ -656,6 +861,14 @@ class SpokenTransitionTest(unittest.TestCase):
 
 
 class Step2StandardVoiceTest(unittest.TestCase):
+    def test_only_unambiguous_playback_requests_are_local(self):
+        for phrase in ("复述一下", "请再重复一遍。", "复述一遍", "再读一遍"):
+            self.assertEqual(playback_command(phrase).action, "repeat")
+        self.assertEqual(playback_command("再小声点").value, -1)
+        for phrase in ("让孩子小声一点", "声音大一点会吵到她吗", "音量调到-55%", "音量调到六十再播歌",
+                       "把电视音量调到60%", "再说一遍今天的课表", "用英语重复一下", "复述一下这句话", "明天的天气"):
+            self.assertIsNone(playback_command(phrase), phrase)
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)

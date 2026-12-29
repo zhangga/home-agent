@@ -317,8 +317,9 @@ def main() -> None:
         with UdpAudioReceiver(host=args.host, port=args.port, timeout_s=0.35 if runtime else 1.0) as rx:
             audio_source = rx
             if runtime is not None:
-                array_player = ResidentPlayer(rx, synth=runtime.tts.synthesize)
-                mac_player = MacPlayer(synth=runtime.tts.synthesize)
+                home_store = HouseholdStore(args.home_db)
+                array_player = ResidentPlayer(rx, synth=runtime.tts.synthesize, gain=home_store.output_gain)
+                mac_player = MacPlayer(synth=runtime.tts.synthesize, gain=home_store.output_gain)
                 player = OutputRouter(array_player, mac_player, array_observed_externally=True)
                 input_mux = AudioInputMux(rx, on_array_frame=array_player.observe)
                 services.callback(input_mux.close)
@@ -326,7 +327,6 @@ def main() -> None:
                 runtime.attach_audio(AudioRouter(input_mux, player, on_change=runtime.on_audio_change))
 
                 path = runtime.paused_path.with_name("wake-enabled")
-                home_store = HouseholdStore(args.home_db)
                 auto_capture = AutoCaptureWorker(
                     home_store,
                     runtime.paused_path.with_name("auto-capture.json"),

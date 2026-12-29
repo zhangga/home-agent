@@ -239,7 +239,8 @@ class AdminRuntime:
             if not resident.player.ready:
                 raise RuntimeError("当前播报音箱未就绪，请检查客厅音箱或切换为 Mac 测试音频通道。")
             output_mode = getattr(resident.player, "mode", "array")
-        resident.enqueue_announcement(clean, ignore_quiet_hours=True)
+        if not resident.enqueue_announcement(clean, ignore_quiet_hours=True):
+            raise RuntimeError("未加入播报队列，请检查访客模式和家庭状态。")
         return {"ok": True, "output": output_mode, "text": clean}
 
     def _reset(self, *, quiet=False, reason="模式切换，已中断"):
