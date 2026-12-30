@@ -6,13 +6,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#fffbf2">
   <title>一个周末，用 OpenViking 把旧音箱改造成有记忆的 AI 管家｜小哈 Home Agent</title>
-  <meta name="description" content="一台闲置音箱、一个麦克风和家里的 Mac。在家喊一声小哈，出门发条微信，家庭助手帮全家记事、传话、提醒。听听 18 秒客厅实录。">
+  <meta name="description" content="一台闲置音箱、一个麦克风和家里的 Mac。在家喊一声小哈，出门发条微信，帮全家记收纳与快递、理课表和错题、定闹钟，也能按需通过 Home Assistant 接入车家联动。听听 18 秒客厅实录。">
   <link rel="canonical" href="https://zhangga.github.io/home-agent/">
   <meta property="og:type" content="article">
   <meta property="og:locale" content="zh_CN">
   <meta property="og:site_name" content="Home Agent · 小哈">
   <meta property="og:title" content="一个周末，用 OpenViking 把旧音箱改造成有记忆的 AI 管家">
-  <meta property="og:description" content="在家喊一声小哈，出门发条微信。看看它怎么记住跳绳放在哪儿，再听听真实的客厅问答。">
+  <meta property="og:description" content="在家喊一声小哈，出门发条微信。拍照收纳、记快递、听写错题、定闹钟，也能按需通过 Home Assistant 接入车家联动。听听真实的客厅问答。">
   <meta property="og:url" content="https://zhangga.github.io/home-agent/">
   <meta property="og:image" content="https://zhangga.github.io/home-agent/assets/share.jpg">
   <meta property="og:image:alt" content="阳光下的水豚小音箱和麦克风，身后是一起读书的母子">
@@ -44,6 +44,7 @@
         <a href="#privacy">隐私与安全</a>
         <a href="#setup">搭建指南</a>
         <a href="#design">架构与实现</a>
+        <a href="#more">更多能力</a>
         <a href="#future">未来规划</a>
       </nav>
       <a class="repo" href="https://github.com/zhangga/home-agent" target="_blank" rel="noopener noreferrer">
@@ -139,7 +140,7 @@
     <section id="recording" class="wrap recording">
       <div class="record-text">
         <h2>一条微信，<wbr>一份寒假安排</h2>
-        <p>微信发<strong>文字、图片、语音或文件</strong>都行，课表拍照就能导入。我把寒假通知转给小哈，它就理清了考试和接送时间，还更新了爸爸的家长会提醒。</p>
+        <p>微信发<strong>文字、图片、语音或文件</strong>都行，课表拍照就能导入。我把寒假通知转给小哈，它理清了放假、考试和接送时间，还把带物、穿着、缴费截止和家长会提醒同步进了课表与早晚简报。</p>
         <p>这周五是元旦，学校放假。小哈还提醒我，<strong>课表上下午 5 点有英语课</strong>。</p>
       </div>
       <div class="player">
@@ -181,11 +182,15 @@
         </details>
         <details>
           <summary>微信私聊会共享吗？</summary>
-          <p>普通私聊不会自动分享，家庭清单则全家可查。</p>
+          <p>不会。原始私聊、照片和个人记忆都留在各自的个人空间。只有明确要求共享或逐条确认适合全家的内容，才会提炼非敏感摘要写进家庭 OpenViking；说「只给我记」则跳过。快递不存短信原文和验证码，药盒不录病历，共享记录随时可查可撤回。</p>
         </details>
         <details>
           <summary>家里来客人怎么办？</summary>
-          <p>访客模式会暂停自动收录和私事播报。声纹识别不能代替权限控制。要彻底停止外接麦克风收音，可以断开它的电源。</p>
+          <p>访客模式会暂停自动收录、主动播报，以及共享资料、快递、车况等家庭私事的读写，客厅只回答公开问题。声纹识别不能代替权限控制。要彻底停止外接麦克风收音，可以断开它的电源。</p>
+        </details>
+        <details>
+          <summary>接了智能家居和车家插件，会不会误操作？</summary>
+          <p>所有插件默认关闭，仅在 Mac 本机管理页和命令行管理，不对配对手机开放。查车与控车分开授权（只读查车不定位、不唤醒），空调控制默认关闭且需独立令牌与两步确认，并带低电量与频次保护，撤销权限后原有会话立即失效。</p>
         </details>
       </div>
     </section>
@@ -209,7 +214,7 @@
         <div>
           <h2>小哈的架构与实现</h2>
           <p><strong>音箱和微信共用一张购物清单。</strong>牛奶买完就能勾掉，<strong>OpenViking</strong> 还记得家里爱喝低脂奶。</p>
-          <p>客厅语音在 Mac 上转成文字，和微信消息分别交给对应的 SuperAgent 助手。家庭清单、日程和物品位置由 home-mcp 读写，家人的习惯和偏好由 OpenViking 记住。</p>
+          <p>客厅语音在 Mac 上转成文字，和微信消息分别交给对应的 SuperAgent 助手。<strong>OpenViking 是唯一的记忆系统</strong>，统一保存长期偏好与微信、客厅共享的资料；物品位置、药盒、快递、课表和清单等业务状态由 home-mcp 读写本机 SQLite。Home Assistant 与车家联动作为独立可选插件挂载，不影响语音主链路。</p>
         </div>
         <a data-zoom class="visual" href="assets/architecture.webp" aria-label="放大简版架构图">
           <img width="1196" height="1316" loading="lazy" src="assets/architecture.webp" alt="小哈的工作原理。客厅语音和微信分别接入，SuperAgent 理解并整理信息，家庭记录保存在本机 SQLite，长期记忆交给 OpenViking。">
@@ -219,23 +224,44 @@
         <summary>技术细节与完整架构图</summary>
         <p>我用的麦克风是 ReSpeaker XVF3800 + XIAO ESP32-S3。</p>
         <a class="visual" data-zoom href="assets/technical.jpg" aria-label="放大技术架构图">
-          <img src="assets/technical.jpg" width="2400" height="1540" loading="lazy" alt="技术架构详图。客厅与个人微信的独立助手通过统一的 home-mcp 服务，共用家庭事实库、提醒调度与传话功能。">
+          <img src="assets/technical.jpg" width="2400" height="1540" loading="lazy" alt="技术架构详图。客厅与个人微信的独立助手通过统一的 home-mcp（31 个标准工具）与可选插件，共用 SQLite 业务状态、OpenViking 唯一记忆系统与零魔改投递调度。">
         </a>
-        <p class="guides"><a href="https://github.com/zhangga/home-agent/blob/main/docs/wifi-playback.md">接线与配对指南</a><a href="https://github.com/zhangga/home-agent/blob/main/docs/design.md">完整架构设计</a></p>
+        <p class="guides"><a href="https://github.com/zhangga/home-agent/blob/main/docs/wifi-playback.md" target="_blank" rel="noopener noreferrer">接线与配对指南</a><a href="https://github.com/zhangga/home-agent/blob/main/docs/design.md" target="_blank" rel="noopener noreferrer">完整架构设计</a><a href="https://github.com/zhangga/home-agent/blob/main/docs/plugins.md" target="_blank" rel="noopener noreferrer">插件扩展说明</a><a href="https://github.com/zhangga/home-agent/blob/main/docs/admin.md" target="_blank" rel="noopener noreferrer">管理页指南</a></p>
       </details>
+    </section>
+
+    <section id="more" class="more">
+      <div class="wrap split more-grid">
+        <figure class="more-art">
+          <a class="visual" data-zoom href="assets/more.webp" aria-label="放大查看近期新增能力示意图">
+            <img width="864" height="1152" loading="lazy" src="assets/more.webp" alt="六格手绘插画：拍照收纳与药盒、快递与学校通知、连续追问与复述、计时闹钟与自检、智能家居插件、车家联动插件。">
+          </a>
+          <figcaption>最近陆续补上的日常能力与可选插件示意（智能家居与车机插件默认关闭）</figcaption>
+        </figure>
+        <div class="more-copy">
+          <h2>后来补上的顺手能力</h2>
+          <p>家里天天用，冒出来的都是具体琐事。这里会持续记录后续补上的日常能力和可选扩展。</p>
+          <ul class="more-list">
+            <li><b>微信一拍一转</b>拍抽屉和药盒核对后批量记位置与有效期（不录病历）；转发快递只留站点和取件码、取完一句话清明码；私聊确认的错题、听写词和学校通知自动同步到客厅与早晚简报。</li>
+            <li><b>客厅更好聊，也更省心</b>支持先叫名字听「我在」再问、12 秒连续追问与复述；语音直接调音量、夜间自动轻声；新增命名计时器、单次闹钟与定时自检（异常微信提醒）。</li>
+            <li><b>可选插件（默认关闭）</b>支持按需接入 Home Assistant 与车机联动——可只读查车况（电量、续航、温度、空调与门窗，逐项附真实上报时间，不定位不唤醒），也可在客厅或个人微信经两步确认远程开关与调节空调，结果自动播报并推送。</li>
+          </ul>
+          <p class="more-link"><a href="https://github.com/zhangga/home-agent/blob/main/docs/plugins.md" target="_blank" rel="noopener noreferrer">查看插件接入说明</a></p>
+        </div>
+      </div>
     </section>
 
     <section id="future" class="future">
       <div class="wrap split">
         <div>
           <h2>未来规划</h2>
-          <p>接下来，我想通过 MCP 和 Skill 给小哈接入更多设备和服务。图里的五个场景都还在计划中。</p>
+          <p>接下来，我想继续通过可选插件、MCP 和 Skill 给小哈接入更多设备和服务。图里的「智能家居」底座和「车家联动」已率先落地（已打通 Home Assistant 接入、车况查询与空调两步确认控制），其余场景和更多家电联动仍在计划中。</p>
           <ul class="plans">
-            <li><b>家庭看板</b>抬头看课表和日程</li>
+            <li><b>车家联动</b>已打通只读查车与两步确认控空调，后续扩展更多舒适与联动能力</li>
+            <li><b>智能家居</b>已搭好 Home Assistant 插件底座，后续接入客厅电视、灯光、窗帘与空调联动</li>
+            <li><b>家庭看板</b>抬头看课表、天气和日程</li>
             <li><b>睡前故事</b>接着昨晚的故事讲</li>
-            <li><b>智能家居</b>关灯、拉窗帘、调空调</li>
-            <li><b>音乐与陪伴</b>放音乐、白噪音和睡前故事</li>
-            <li><b>车家联动</b>查电量，提前开空调</li>
+            <li><b>音乐与陪伴</b>放音乐、白噪音和长文播客</li>
           </ul>
         </div>
         <a class="visual" data-zoom href="assets/future.webp" aria-label="放大未来规划图">

@@ -27,7 +27,7 @@ svg{width:1.2em;height:1.2em;fill:none;stroke:currentColor;stroke-linecap:round;
 .bar,.brand,.repo,.bar nav,footer .wrap,footer a,.source-link{display:flex;align-items:center}
 .bar{height:var(--head);justify-content:space-between}
 .brand{font:750 23px/1.2 "Avenir Next",system-ui,sans-serif;letter-spacing:-.055em;gap:9px;color:var(--pine);white-space:nowrap}
-.bar nav{gap:clamp(18px,2.5vw,36px);font-size:15px;font-weight:550;color:#354b3d}
+.bar nav{gap:clamp(14px,2vw,30px);font-size:15px;font-weight:550;color:#354b3d}
 .bar nav a{padding:10px 0;position:relative}
 .bar nav a::after{content:"";height:3px;position:absolute;bottom:2px;left:50%;right:50%;background:var(--honey);border-radius:3px;transition:.18s ease}
 .bar nav a:is(:hover,[aria-current])::after{left:16%;right:16%}
@@ -108,7 +108,7 @@ figcaption,.photo p{color:var(--muted);font-size:14px;line-height:1.65;text-alig
 .scene-strip>span:nth-child(3){top:40.8%}
 .scene-strip>span:nth-child(4){top:60%}
 .scene-strip>span:nth-child(5){top:80%}
-.recording,.privacy,.setup,.design,.future{padding-block:var(--gap)}
+.recording,.more,.privacy,.setup,.design,.future{padding-block:var(--gap)}
 .player{padding:clamp(24px,3vw,42px);background:var(--pine);border-radius:22px;color:#f7ffed}
 .player h3{font-size:clamp(19px,1.93vw,30px);margin:21px 0 20px -.42em;line-height:1.5;color:inherit}
 .kicker{display:flex;align-items:center;gap:9px;font-weight:600;line-height:1.55}
@@ -135,6 +135,16 @@ details>p{line-height:1.8;font-size:16px;margin-bottom:16px;color:#485a50}
 .transcript summary{font-size:14px;color:#d9eadb;font-weight:500;padding:13px 0 0}
 .transcript p{margin:12px 0 0;font-size:15px;color:#e3eee2}
 .transcript b{color:#ffda7d}
+.more{background:var(--paper)}
+.more-grid{grid-template-columns:46% 46%;align-items:center}
+.more-art .visual{border:1px solid #ede4d1}
+.more-list{list-style:none;padding:0;margin-top:24px}
+.more-list li{padding:15px 0;border-top:1px solid #e6dec9;font-size:15.5px;line-height:1.82;color:#3f5247;text-wrap:pretty}
+.more-list li:last-child{border-bottom:1px solid #e6dec9}
+.more-list b{display:block;font-size:16.5px;line-height:1.5;margin-bottom:4px}
+.more-link{margin-top:18px}
+.more-link a{color:var(--green);text-decoration:underline;font-weight:600;font-size:15px}
+.more-link a:hover{color:var(--leaf)}
 .privacy{border-top:1px solid var(--line);align-items:start}
 .questions{margin-top:-13px}
 .questions details,#technical{border-bottom:1px solid var(--line)}
@@ -181,7 +191,7 @@ body:has(dialog[open]){overflow:hidden}
 }
 @media(max-width:1110px){
   :root{--edge:4.5vw;--head:70px}
-  .bar nav{font-size:14px;gap:20px}
+  .bar nav{font-size:14px;gap:15px}
   .brand{font-size:21px;gap:7px}
   .hero{min-height:490px}
   .intro{padding-block:48px 72px}
@@ -225,6 +235,8 @@ body:has(dialog[open]){overflow:hidden}
   .player{padding:23px}
   .player .controls{gap:11px}
   .samples{gap:1px}
+  .more-list li{font-size:15px;padding:13px 0}
+  .more-list b{font-size:16px}
   .plans li{font-size:15px;gap:8px}
 }
 @media(max-width:760px){
@@ -285,6 +297,9 @@ body:has(dialog[open]){overflow:hidden}
   .kicker{font-size:15px}
   .kicker span{font-size:13px}
   .transcript{margin-top:18px}
+  .more-copy{order:-1}
+  .more-list{margin-top:18px}
+  .more-list li{font-size:15px;padding:13px 0}
   .privacy{gap:20px}
   .questions{margin-top:0}
   summary{font-size:16px;padding:15px 0}
@@ -299,7 +314,9 @@ body:has(dialog[open]){overflow:hidden}
   .steps li+li{margin-top:19px}
   #technical{margin-top:24px}
   .guides{font-size:14px}
-  .plans{display:none}
+  .plans{margin-top:18px}
+  .plans li{gap:12px;font-size:15px}
+  .plans b{min-width:4.5em}
   footer .wrap{padding-block:25px;gap:15px}
   footer a{font-size:13px}
   footer .brand{gap:5px;font-size:15px}
