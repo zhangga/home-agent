@@ -313,6 +313,24 @@
 .car-climate-access > p {
   margin-top: 8px;
 }
+.car-climate-owners {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.car-climate-owners li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #f4f8f4;
+  font-size: 13px;
+}
 .car-climate-form {
   display: grid;
   gap: 14px;

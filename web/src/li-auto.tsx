@@ -3,7 +3,13 @@ import { AirVent, CarFront, CircleAlert, KeyRound, LoaderCircle, RefreshCw, Sear
 import { Modal } from './layout'
 import { InstanceGrants, request, type Instance, type Params, type Plugin } from './plugin-shared'
 
-export type CarPlugin = Plugin<{ bound: boolean; vehicle: string; readOnly: boolean; climateOwner?: string }>
+export type CarPlugin = Plugin<{
+  bound: boolean
+  vehicle: string
+  readOnly: boolean
+  climateOwner?: string | null
+  climateOwners?: string[]
+}>
 type Candidate = { id: string; model: string; deviceSuffix: string; battery: number | null; sensors: number }
 type Signal = {
   label: string
@@ -72,42 +78,65 @@ function ClimateAccess({ plugin, busy, run }: {
   run: (action: string, data?: Params) => void
 }) {
   const [open, setOpen] = useState(false)
-  const [selected, select] = useState('')
+  const [selected, select] = useState<string[]>([])
   const [token, setToken] = useState('')
   const [confirmed, confirm] = useState(false)
   const { instances, settings } = plugin
-  const owner = settings.climateOwner
-  const current = instances.find(i => i.id === owner)
+  const owners = settings.climateOwners ?? (settings.climateOwner ? [settings.climateOwner] : [])
+  const current = owners.map(id => instances.find(i => i.id === id))
+  const ownerNames = owners.map((id, idx) => current[idx]?.name || id).join('、')
+  const anyUnavailable = owners.some((id, idx) => {
+    const inst = current[idx]
+    return !inst || !inst.climateAuthorized
+  })
   const candidates = instances.filter(i => i.climateEligible && i.authorized && !i.blocked)
-  const ready = !busy && !owner && confirmed && token.trim() && candidates.some(i => i.id === selected)
+  const validSelected = selected.filter(id => candidates.some(i => i.id === id))
+  const ready = !busy && !owners.length && confirmed && token.trim() && validSelected.length > 0
 
   function close() {
     setOpen(false)
     setToken('')
-    select('')
+    select([])
+    confirm(false)
+  }
+
+  function toggle(id: string) {
+    select(prev => prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id])
     confirm(false)
   }
 
   return <section className="car-climate-access" aria-label="前排空调控制授权">
     <div className="ha-buttons">
       <h3><AirVent size={17} />前排空调控制</h3>
-      {owner
+      {owners.length > 0
         ? <button className="link danger" disabled={busy} onClick={() => run('disable-climate')}>撤销空调控制</button>
         : <button className="btn secondary small" disabled={busy || !candidates.length}
             onClick={() => setOpen(true)}>单独授权</button>}
     </div>
-    {owner
-      ? <p>已授权「{current?.name || owner}」开关空调和调温。每次操作都需在助手客户端确认。{!current?.climateEligible && '当前不可用，请核对访客模式、身份和助手挂载。'}撤销控制会保留查车权限。</p>
-      : <p>默认关闭。只能授权给车主的个人微信助手，客厅助手始终只读。</p>}
-    {!owner && !candidates.length && <small>请先给车主的个人助手授权查车。访客模式下无法启用控制。</small>}
+    {owners.length > 0
+      ? <>
+          <p>已授权「{ownerNames}」开关前排空调和调温，每次操作需两步口头或文字确认。{anyUnavailable && '当前存在受限助手，请核对访客模式、身份和助手挂载。'}撤销控制会保留查车权限。</p>
+          {owners.length > 1 && <ul className="car-climate-owners" aria-label="已授权空调控制的助手">
+            {owners.map((id, idx) => {
+              const inst = current[idx]
+              return <li key={id}>
+                <span>{inst?.name || id} · {id}{inst && !inst.climateAuthorized ? '（当前受限）' : ''}</span>
+                <button className="link danger" disabled={busy}
+                  onClick={() => run('disable-climate', { instance: id })}>撤销此助手</button>
+              </li>
+            })}
+          </ul>}
+        </>
+      : <p>默认关闭。可授权给已获查车授权的客厅助手或成年个人微信助手，每次操作需两步口头或文字确认。</p>}
+    {!owners.length && !candidates.length && <small>请先给客厅或成年个人助手授权查车。访客模式下无法启用控制。</small>}
     {open && <Modal title="授权前排空调控制" close={close}>
-      <p>理想 i6 · 本机编号 {settings.vehicle.slice(-6)}。允许开关前排空调和调温（16–30°C）。每次都需在助手客户端确认，不支持确认表单的客户端只能查询。</p>
+      <p>理想 i6 · 本机编号 {settings.vehicle.slice(-6)}。允许开关前排空调和调温（16–30°C）。每次操作会先复述动作与温度，等本人下一轮确认后才下发；访客模式下暂停控制。</p>
       <div className="car-climate-form">
         <fieldset className="car-bind">
-          <legend>车主个人助手</legend>
+          <legend>允许控制空调的助手（可多选）</legend>
           {candidates.map(i => <label key={i.id}>
-            <input type="radio" name="climate-owner" checked={selected === i.id}
-              onChange={() => { select(i.id); confirm(false) }} />
+            <input type="checkbox" checked={selected.includes(i.id)}
+              onChange={() => toggle(i.id)} />
             {i.name} · {i.id}
           </label>)}
         </fieldset>
@@ -116,14 +145,14 @@ function ClimateAccess({ plugin, busy, run }: {
         </label>
         <small>需单独安装 HA 前排空调扩展并明确开启控制。令牌仅保存在本机，不可复用查车令牌。授权检查不会向车辆发指令。</small>
         <div className="car-bind"><label>
-          <input type="checkbox" checked={confirmed} disabled={!selected} onChange={e => confirm(e.target.checked)} />
-          我已核对车辆和车主，允许所选助手控制前排空调
+          <input type="checkbox" checked={confirmed} disabled={!validSelected.length} onChange={e => confirm(e.target.checked)} />
+          我已核对车辆和所选助手，允许通过两步确认控制前排空调
         </label></div>
       </div>
       <div className="modal-actions">
         <button className="btn secondary" onClick={close}>取消</button>
         <button className="btn primary" disabled={!ready} onClick={() => {
-          run('enable-climate', { instance: selected, vehicle: settings.vehicle, confirm: confirmed, token })
+          run('enable-climate', { instances: validSelected, vehicle: settings.vehicle, confirm: confirmed, token })
           close()
         }}>确认授权控制</button>
       </div>
@@ -171,7 +200,7 @@ export function CarPanel({ plugin, connected, disabled, update, setBusy }: Props
 
   return <section className="card panel car-panel" aria-label="理想 i6 车况">
     <div className="panel-top">
-      <h2><CarFront size={21} />理想 i6<span className="car-badge">{settings.climateOwner ? '空调已授权' : '只读车况'}</span></h2>
+      <h2><CarFront size={21} />理想 i6<span className="car-badge">{(settings.climateOwners?.length || settings.climateOwner) ? '空调已授权' : '只读车况'}</span></h2>
       {connected && <button className={'btn small ' + (enabled ? 'secondary' : 'primary')} disabled={busy}
         onClick={() => enabled ? setModal('disable') : run('enable')}>{enabled ? '停用查车' : '启用查车'}</button>}
     </div>

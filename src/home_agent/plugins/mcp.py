@@ -9,13 +9,12 @@ from .manager import PluginManager
 class PluginService:
     server_version = "1.0"
 
-    def __init__(self, manager: PluginManager, instance: str, grant_id: str, *, confirm_climate=None):
+    def __init__(self, manager: PluginManager, instance: str, grant_id: str):
         self.manager = manager
         self.instance = instance
         self.grant_id = grant_id
         self.server_name = manager.key
         self.session = None
-        self.confirm_climate = confirm_climate
 
     @property
     def instructions(self) -> str:
@@ -47,10 +46,7 @@ class PluginService:
     def _tools(self, config: dict) -> list[dict]:
         plugin = implementation(self.server_name)
         if self.server_name == "home_car":
-            tools = plugin.tools(self.manager, config, (self.instance, self.grant_id))
-            if self.confirm_climate is None:
-                return [tool for tool in tools if tool["name"] != "car_climate"]
-            return tools
+            return plugin.tools(self.manager, config, (self.instance, self.grant_id))
         return plugin.TOOLS
 
     def list_tools(self) -> list[dict]:
@@ -67,8 +63,6 @@ class PluginService:
                     or (arguments is not None and not isinstance(arguments, dict))):
                 raise PluginError("未开放该工具或参数。")
             args = (self.manager, config, name, (self.instance, self.grant_id), arguments or {})
-            if self.server_name == "home_car":
-                return plugin.call(*args, confirm=self.confirm_climate)
             return plugin.call(*args)
         except PluginError:
             raise

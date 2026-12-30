@@ -33,11 +33,12 @@ def main(argv=None) -> int:
     bind.add_argument("--vehicle", required=True, help="本机发现结果中的车辆标识")
     bind.add_argument("--control-disabled", action="store_true", required=True,
                       help="确认已在 HA 的理想集成中关闭车控")
-    climate = commands.add_parser("enable-climate", help="单独授权车主个人助手控制已绑定 i6 的前排空调")
-    climate.add_argument("instance")
+    climate = commands.add_parser("enable-climate", help="单独授权指定助手控制已绑定 i6 的前排空调")
+    climate.add_argument("instances", nargs="+", help="一个或多个已获查车授权的助手实例")
     climate.add_argument("--vehicle", required=True)
-    climate.add_argument("--confirm", action="store_true", required=True, help="确认车主、车辆及独立控制权限")
-    commands.add_parser("disable-climate", help="撤销空调控制并保留查车授权")
+    climate.add_argument("--confirm", action="store_true", required=True, help="确认车辆、助手及独立控制权限")
+    disable_climate = commands.add_parser("disable-climate", help="撤销空调控制并保留查车授权")
+    disable_climate.add_argument("instance", nargs="?", help="仅撤销指定助手的空调控制；省略则全部撤销")
     settings = commands.add_parser("configure")
     target = settings.add_mutually_exclusive_group(required=True)
     target.add_argument("--url", help="已有 Home Assistant 的根地址")
@@ -54,11 +55,7 @@ def main(argv=None) -> int:
         from .mcp import PluginService
 
         with closing(PluginService(manager, args.instance, args.grant_id)) as service:
-            if args.plugin == "home_car":
-                from .car_stdio import CarInput
-                serve_stdio(service, stdin=CarInput(service, sys.stdin, sys.stdout))
-            else:
-                serve_stdio(service)
+            serve_stdio(service)
         return 0
     data = {}
     try:
@@ -66,7 +63,7 @@ def main(argv=None) -> int:
             raise PluginError("空调授权仅适用于理想 i6。")
         if args.action in ("configure", "enable-climate"):
             if args.action == "enable-climate":
-                data.update(instance=args.instance, vehicle=args.vehicle, confirm=args.confirm)
+                data.update(instances=args.instances, vehicle=args.vehicle, confirm=args.confirm)
             elif args.plugin != "home_assistant":
                 raise PluginError("连接与令牌只在 home_assistant 中配置。")
             else:
@@ -77,6 +74,8 @@ def main(argv=None) -> int:
                 if not token:
                     raise PluginError("令牌不能为空。")
                 data["token"] = token
+        elif args.action == "disable-climate" and args.instance:
+            data["instance"] = args.instance
         elif args.action == "bind":
             data.update(vehicle=args.vehicle, controlDisabled=args.control_disabled)
         elif args.action in ("grant", "revoke"):

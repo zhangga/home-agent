@@ -205,9 +205,8 @@ class PluginManager:
 
     def _revoke(self, state: dict, aids: list[str]) -> None:
         grants = state["grants"]
-        ac = state["config"].get("climate")
-        if self.key == "home_car" and ac is not None and (not isinstance(ac, dict) or ac.get("instance") in aids):
-            implementation(self.key).clear_climate(state["config"])
+        if self.key == "home_car" and state["config"].get("climate") is not None:
+            implementation(self.key).revoke_climate_instances(self, state["config"], aids)
         for aid in aids:
             grants[aid]["active"] = False
         self._save(state)  # revoke access even if cleanup fails or an old process is alive
@@ -252,7 +251,9 @@ class PluginManager:
                 cleanup=bool(grant and not grant["active"]),
             ))
             if self.key == "home_car" and grant and grant["active"] and mounted and not restriction:
-                instances[-1]["climateEligible"] = implementation(self.key).eligible(self, state["config"], aid, grant)
+                impl = implementation(self.key)
+                instances[-1]["climateEligible"] = impl.eligible(self, state["config"], aid, grant)
+                instances[-1]["climateAuthorized"] = impl.climate_authorized(self, state["config"], aid, grant)
         info = implementation(self.key).summary(state["config"]) if enabled or state["config"] else {}
         return dict(id=self.key, name=CATALOG[self.key], enabled=enabled, instances=instances,
                     background=False, settings=info)
@@ -309,6 +310,9 @@ class PluginManager:
                     state["enabled"] = False
                     if self.parent:
                         state["config"] = {}
+                    if self.key == "home_car":
+                        with suppress(OSError):
+                            (self.directory / "climate-pending.json").unlink(missing_ok=True)
                     self._revoke(state, list(grants))
                     self._disable_dependents()
                 elif action == "revoke":

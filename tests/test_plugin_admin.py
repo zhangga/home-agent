@@ -24,6 +24,7 @@ class PluginAdminTests(unittest.TestCase):
         self.ovsa.mkdir()
         (self.ovsa / "config.json").write_text(json.dumps({"agents": [
             {"id": "alice", "primaryRuntime": "agy", "channel": "weixin", "displayName": "小舟"},
+            {"id": "homeagent", "primaryRuntime": "codex", "channel": "home-voice", "displayName": "麦克"},
         ]}))
         app = create_app(Mock(), 19436, store=self.store, ovsa_dir=self.ovsa)
         self.browser = self.enterContext(TestClient(app, base_url=ORIGIN))
@@ -99,22 +100,27 @@ class PluginAdminTests(unittest.TestCase):
         vehicle = car("discover").json()["vehicles"][0]["id"]
         car("bind", vehicle=vehicle, controlDisabled=True)
         self.assertTrue(car("grant", instance="alice").json()["settings"]["readOnly"])
-        args = dict(instance="alice", confirm=True, vehicle=vehicle, token="local-write-secret")
+        self.assertTrue(car("grant", instance="homeagent").json()["settings"]["readOnly"])
+        args = dict(instances=["alice", "homeagent"], confirm=True, vehicle=vehicle, token="local-write-secret")
         self.assertEqual(self.browser.post(prefix + "enable-climate", json=args).status_code, 403)
         failed = car("enable-climate", **dict(args, confirm=False))
         self.assertEqual(failed.status_code, 400)
         enabled = car("enable-climate", **args)
-        self.assertEqual(enabled.json()["settings"]["climateOwner"], "alice")
+        self.assertEqual(enabled.json()["settings"]["climateOwners"], ["alice", "homeagent"])
         self.assertIn("/api/states/" + front, fake.paths)
         fake.paths.clear()
         status = self.browser.get("/api/plugins")
-        for action in ("car_climate", "car_command_status", "call_service"):
+        for action in ("car_climate", "confirm_car_climate", "car_command_status", "call_service"):
             self.assertEqual(car(action, action_name="off").status_code, 400)
+        partial = car("disable-climate", instance="homeagent")
+        self.assertEqual(partial.json()["settings"]["climateOwners"], ["alice"])
+        self.assertEqual(partial.json()["settings"]["climateOwner"], "alice")
         disabled = car("disable-climate")
         self.assertTrue(disabled.json()["settings"]["readOnly"])
+        self.assertEqual(disabled.json()["settings"]["climateOwners"], [])
         self.assertTrue(disabled.json()["instances"][0]["authorized"])
         self.assertFalse(fake.paths)
-        for response in (failed, enabled, status, disabled):
+        for response in (failed, enabled, status, partial, disabled):
             self.assertNotIn("local-write-secret", response.text)
             self.assertNotIn("local-read-secret", response.text)
             self.assertNotIn(front, response.text)

@@ -28,14 +28,19 @@ TOOLS = [{
 
 
 def summary(config: dict) -> dict:
+    from . import car_climate
+
     vehicle = config.get("vehicle")
-    climate = config.get("climate")
-    owner = climate.get("instance") if isinstance(climate, dict) and config.get("controlDisabled") is False else None
-    if not isinstance(owner, str) or not re.fullmatch("[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}", owner):
-        owner = None
+    owners = car_climate.authorized_instances(config)
     bound = bool(isinstance(vehicle, str) and re.fullmatch("[0-9a-f]{16}", vehicle)
-                 and (config.get("controlDisabled") is True or owner))
-    return dict(bound=bound, vehicle=vehicle if bound else "", readOnly=not owner, climateOwner=owner)
+                 and (config.get("controlDisabled") is True or bool(owners)))
+    return dict(
+        bound=bound,
+        vehicle=vehicle if bound else "",
+        readOnly=not owners,
+        climateOwners=owners if bound else [],
+        climateOwner=owners[0] if bound and len(owners) == 1 else None,
+    )
 
 
 def clear_climate(config: dict) -> None:
@@ -43,13 +48,22 @@ def clear_climate(config: dict) -> None:
     config["controlDisabled"] = True
 
 
-def eligible(manager, config: dict, aid: str, grant: dict) -> bool:
-    if grant["voice"]:
-        return False
+def revoke_climate_instances(manager, config: dict, aids: list[str]) -> None:
     from . import car_climate
-    if config.get("controlDisabled") is False:
-        return car_climate.allowed(manager, config, (aid, grant["id"]))
-    return bool(manager.voice_allowed() and car_climate.owner_member(manager, aid))
+    car_climate.revoke_instances(manager, config, aids)
+
+
+def eligible(manager, config: dict, aid: str, grant: dict) -> bool:
+    from . import car_climate
+    if not manager.voice_allowed():
+        return False
+    ok, _ = car_climate.eligible_target(manager, aid, grant["voice"])
+    return ok
+
+
+def climate_authorized(manager, config: dict, aid: str, grant: dict) -> bool:
+    from . import car_climate
+    return car_climate.allowed(manager, config, (aid, grant["id"]))
 
 
 def tools(manager, config: dict, session: tuple[str, str]) -> list[dict]:
@@ -178,10 +192,10 @@ def _answer(snapshot: dict) -> str:
     return "。".join(lines) + "。"
 
 
-def call(manager, config: dict, name: str, session: tuple[str, str], arguments: dict, *, confirm=None) -> str:
-    if name in ("car_climate", "car_command_status"):
+def call(manager, config: dict, name: str, session: tuple[str, str], arguments: dict) -> str:
+    if name in ("car_climate", "confirm_car_climate", "car_command_status"):
         from . import car_climate
-        return car_climate.call(manager, config, name, session, arguments, confirm=confirm)
+        return car_climate.call(manager, config, name, session, arguments)
     if name != "car_status":
         raise PluginError("只允许查车况。")
     try:

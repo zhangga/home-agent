@@ -221,62 +221,23 @@ class HomeAgent:
         subprocess.run(["npm", "run", "test", "--", "plugins.spec.ts", "--grep", "i6", "--reporter=line"],
                        env=env, cwd=ROOT / "web", check=True, timeout=110)
 
-    def _simulated_approval(self, command, stdin, arguments, approve):
-        # This client exists only inside the test's synthetic HA. Do not auto-approve an arbitrary mount.
-        if not __debug__ or "--control-simulated" not in sys.argv or command != self.driver:
-            raise AssertionError("Interactive test client is limited to synthetic control scenarios")
-        assert command[:5] == [str(ROOT / "scripts/home-plugins.sh"), "--db", str(self.db),
-                               "--ovsa-dir", str(self.ovsa)]
-        settings = json.loads((self.root / "plugins/home_assistant/settings.json").read_text())
-        assert settings["config"]["url"] == f"http://{LOCAL}:{self.test_ha_port}"
-        assert self.test_ha_port not in {8765, 11434, 12345, 18123}
-        env = {"HOME": str(self.root), "PATH": os.defpath, "PYTHONUTF8": "1"}
-        with subprocess.Popen(command, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, env=env, text=True) as process:
-            try:
-                process.stdin.write(stdin)
-                process.stdin.flush()
-                raw = bytearray()
-                while raw.count(b"\n") < 3:
-                    if not select.select([process.stdout], [], [], 20)[0]:
-                        raise AssertionError("Timed out waiting for the mock client form")
-                    block = os.read(process.stdout.fileno(), 65536)
-                    assert block and len(raw) < 256 * 1024
-                    raw.extend(block)
-                init, tools, request = map(json.loads, raw.splitlines())
-                assert "car_climate" in init["result"]["instructions"]
-                assert request["method"] == "elicitation/create", request.get("method")
-                form = request["params"]
-                assert form["requestedSchema"]["properties"]["approve"]["default"] is False
-                assert {"on": "开启", "set_temperature": "调至", "off": "关闭"}[arguments["action"]] in form["message"]
-                if "temperature" in arguments:
-                    assert f'{arguments["temperature"]}°C' in form["message"]
-                decision = {"action": "accept", "content": {"approve": True}} if approve else {"action": "decline"}
-                response = dict(jsonrpc="2.0", id=request["id"], result=decision)
-                rest, _ = process.communicate(json.dumps(response) + "\n", timeout=20)
-                assert process.returncode == 0
-                return tools["result"], json.loads(rest)["result"]
-            finally:
-                if process.poll() is None:
-                    process.kill()
-
-    def mcp(self, name="car_status", *, blocked=False, owner=False, approve=True, **arguments):
+    def mcp(self, name="car_status", *, blocked=False, owner=False, climate_enabled=False, **arguments):
         messages = [
-            {"id": 0, "method": "initialize", "params": {"capabilities": {"elicitation": {"form": {}}}}},
+            {"id": 0, "method": "initialize", "params": {"capabilities": {}}},
             {"id": 1, "method": "tools/list", "params": {}},
             {"id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
         ]
         stdin = "".join(json.dumps(dict(msg, jsonrpc="2.0")) + "\n" for msg in messages)
         command = self.driver if owner else self.command
-        if owner and name == "car_climate" and not blocked:
-            tools, call = self._simulated_approval(command, stdin, arguments, approve)
-        else:
-            _, tools, call = [json.loads(line)["result"] for line in self.execute(command, stdin).splitlines()]
+        init, tools, call = [json.loads(line)["result"] for line in self.execute(command, stdin).splitlines()]
         if blocked:
             assert call.get("isError")
             return
-        expected = ["car_status", "car_climate", "car_command_status"] if owner else ["car_status"]
+        expected = (["car_status", "car_climate", "confirm_car_climate", "car_command_status"]
+                    if climate_enabled else ["car_status"])
         assert [t["name"] for t in tools["tools"]] == expected
+        if climate_enabled:
+            assert "confirm_car_climate" in init["instructions"]
         text = call["content"][0]["text"]
         assert not call.get("isError"), text
         assert not any(word in text for word in ("SYNTHETIC", "entity_id", "latitude", "longitude",
@@ -537,14 +498,27 @@ async def control_scenarios(hass, entry, coordinator, agent, frame, api, front, 
     frame["vss"]["ac_on"]["ts"] = (now - timedelta(hours=12)).strftime("%Y-%m-%d %H:%M:%S")
     frame["vss"]["battery_level"]["ts"] = (now - timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S")
     await coordinator.async_refresh()
-    status = await asyncio.to_thread(agent.cli, "home_car", "enable-climate", "driver", "--vehicle",
+    status = await asyncio.to_thread(agent.cli, "home_car", "enable-climate", "driver", "homeagent", "--vehicle",
                                      agent.vehicle, "--confirm", "--token-stdin", stdin=writer)
-    assert status["settings"]["climateOwner"] == "driver" and writer not in str(status)
-    await asyncio.to_thread(agent.mcp, "car_climate", action="on", blocked=True)
-    await asyncio.to_thread(agent.mcp, "car_climate", owner=True, action="set_temperature", temperature=22, blocked=True)
-    await asyncio.to_thread(agent.mcp, "car_climate", owner=True, action="on", wake=True, blocked=True)
-    cancelled = await asyncio.to_thread(agent.mcp, "car_climate", owner=True, action="on", temperature=23, approve=False)
+    assert status["settings"]["climateOwners"] == ["driver", "homeagent"] and writer not in str(status)
+    await asyncio.to_thread(agent.mcp, "car_climate", owner=True, climate_enabled=True,
+                            action="set_temperature", temperature=22, blocked=True)
+    await asyncio.to_thread(agent.mcp, "car_climate", owner=True, climate_enabled=True,
+                            action="on", wake=True, blocked=True)
+    # Test cancel and premature same-turn confirmation rejection.
+    draft = await asyncio.to_thread(agent.mcp, "car_climate", owner=True, climate_enabled=True,
+                                    action="on", temperature=23)
+    assert draft["status"] == "needs_confirmation"
+    # Cross-instance confirm blocked (homeagent cannot confirm driver's draft).
+    await asyncio.to_thread(agent.mcp, "confirm_car_climate", owner=False, climate_enabled=True,
+                            confirmation_id=draft["confirmation_id"], decision="confirm", blocked=True)
+    cancelled = await asyncio.to_thread(agent.mcp, "confirm_car_climate", owner=True, climate_enabled=True,
+                                        confirmation_id=draft["confirmation_id"], decision="cancel")
     assert cancelled["status"] == "cancelled"
+    premature = await asyncio.to_thread(agent.mcp, "car_climate", owner=False, climate_enabled=True,
+                                        action="on", temperature=23)
+    await asyncio.to_thread(agent.mcp, "confirm_car_climate", owner=False, climate_enabled=True,
+                            confirmation_id=premature["confirmation_id"], decision="confirm", blocked=True)
     api.send_command.assert_not_called()
 
     async def report(key, value):
@@ -553,13 +527,18 @@ async def control_scenarios(hass, entry, coordinator, agent, frame, api, front, 
         frame["vss"][key].update(value=value, ts=datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S"))
         await coordinator.async_refresh()
 
-    actions = [("on", 22), ("set_temperature", 24), ("off", None)]
+    # Alternate between living-room homeagent (owner=False) and WeChat driver (owner=True).
+    actions = [("on", 22, False), ("set_temperature", 24, True), ("off", None, False)]
     with patch.object(coordinator, "async_request_refresh", new_callable=AsyncMock) as refresh_spy:
-        for index, (action, temp) in enumerate(actions, 1):
+        for index, (action, temp, use_owner) in enumerate(actions, 1):
             args = {"action": action}
             if temp is not None:
                 args["temperature"] = temp
-            result = await asyncio.to_thread(agent.mcp, "car_climate", owner=True, **args)
+            proposal = await asyncio.to_thread(agent.mcp, "car_climate", owner=use_owner, climate_enabled=True, **args)
+            assert proposal["status"] == "needs_confirmation", proposal
+            await asyncio.sleep(2.05)
+            result = await asyncio.to_thread(agent.mcp, "confirm_car_climate", owner=use_owner, climate_enabled=True,
+                                             confirmation_id=proposal["confirmation_id"], decision="confirm")
             assert result["status"] == "submitted", result
             command = dict(acCtrlValue="OFF" if action == "off" else "ON", acCtrlType="frtACSw", acCountdownTimer="15")
             if temp is not None:
@@ -572,11 +551,13 @@ async def control_scenarios(hass, entry, coordinator, agent, frame, api, front, 
             assert json.loads(api._signed_call_raw.call_args.args[2])["cmdData"] == command
             api._guard.assert_current.assert_called()
             api._signed_call.assert_not_called()
-            await asyncio.to_thread(agent.mcp, "car_climate", owner=True, blocked=True, **args)
+            await asyncio.to_thread(agent.mcp, "confirm_car_climate", owner=use_owner, climate_enabled=True,
+                                    confirmation_id=proposal["confirmation_id"], decision="confirm", blocked=True)
+            await asyncio.to_thread(agent.mcp, "car_climate", owner=use_owner, climate_enabled=True, blocked=True, **args)
 
             async def check(expected):
-                current = await asyncio.to_thread(agent.mcp, "car_command_status", owner=True,
-                                                  command_id=result["command_id"])
+                current = await asyncio.to_thread(agent.mcp, "car_command_status", owner=use_owner,
+                                                  climate_enabled=True, command_id=result["command_id"])
                 assert current["status"] == expected, current
 
             await check("pending")
@@ -599,6 +580,9 @@ async def control_scenarios(hass, entry, coordinator, agent, frame, api, front, 
                 await coordinator.async_refresh()
             print("PASS simulated front AC", action, "submitted, duplicate blocked, new VSS confirmed.")
         refresh_spy.assert_not_called()
+    partial_revoke = await asyncio.to_thread(agent.cli, "home_car", "disable-climate", "homeagent")
+    assert partial_revoke["settings"]["climateOwners"] == ["driver"]
+    await asyncio.to_thread(agent.mcp, "car_climate", owner=False, blocked=True, action="on")
     await asyncio.to_thread(agent.cli, "home_car", "disable-climate")
     await asyncio.to_thread(agent.mcp, "car_climate", owner=True, blocked=True, action="on")
     assert writer not in (agent.root / "plugins/home_car/settings.json").read_text()

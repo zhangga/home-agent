@@ -6,7 +6,7 @@ import unittest
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from fixtures.lixiang import FakeHA
 from home_agent.home_mcp import handle_rpc_message
@@ -18,6 +18,7 @@ from home_agent.plugins.mcp import PluginService
 
 READ = dict(mode="existing", url="https://ha.invalid", token="synthetic-reader")
 WRITE = "synthetic-writer"
+CLIMATE_TOOLS = ["car_status", "car_climate", "confirm_car_climate", "car_command_status"]
 
 
 class ClimateTest(unittest.TestCase):
@@ -49,9 +50,8 @@ class ClimateTest(unittest.TestCase):
         self.car("enable", {})
         self.vehicle = self.car("discover", {})["vehicles"][0]["id"]
         self.car("bind", dict(vehicle=self.vehicle, controlDisabled=True))
-        self.confirm = Mock(return_value=True)
         self.owner, self.other, self.room = (self.grant(a) for a in ("alice", "bob", "homeagent"))
-        self.permission = dict(instance="alice", vehicle=self.vehicle, token=WRITE, confirm=True)
+        self.permission = dict(instances=["alice", "homeagent"], vehicle=self.vehicle, token=WRITE, confirm=True)
         self.switch = self.fake.states["binary_sensor.renamed_1_ac_on"]
         self.target = self.fake.states["sensor.renamed_1_ac_set_temp"]
         self.target["state"] = "21"
@@ -62,10 +62,13 @@ class ClimateTest(unittest.TestCase):
     def grant(self, aid):
         self.car("grant", dict(instance=aid))
         grant = self.manager.read()["grants"][aid]
-        return self.enterContext(closing(PluginService(self.manager, aid, grant["id"], confirm_climate=self.confirm)))
+        return self.enterContext(closing(PluginService(self.manager, aid, grant["id"])))
 
     def enable(self, **args):
-        return self.car("enable-climate", {**self.permission, **args})
+        payload = {**self.permission, **args}
+        if "instance" in args and "instances" not in args:
+            payload.pop("instances", None)
+        return self.car("enable-climate", payload)
 
     @staticmethod
     def names(service):
@@ -80,6 +83,18 @@ class ClimateTest(unittest.TestCase):
             self.assertNotIn(secret, text)
         return text if denied else json.loads(text)
 
+    def execute_two_step(self, arguments, service=None, *, decision="confirm", delay=3.0):
+        """Run car_climate (propose) -> advance clock -> confirm_car_climate."""
+        svc = service or self.owner
+        proposal = self.rpc(arguments, "car_climate", svc)
+        if proposal["status"] != "needs_confirmation":
+            return proposal, None
+        cid = proposal["confirmation_id"]
+        if decision == "cancel":
+            return proposal, self.rpc({"confirmation_id": cid, "decision": "cancel"}, "confirm_car_climate", svc)
+        with patch.object(car_climate, "MIN_CONFIRM_DELAY", 0 if delay >= car_climate.MIN_CONFIRM_DELAY else car_climate.MIN_CONFIRM_DELAY):
+            return proposal, self.rpc({"confirmation_id": cid, "decision": decision}, "confirm_car_climate", svc)
+
     def assert_command(self, action, temperature=None):
         self.post.request.assert_called_once()
         args, kwargs = self.post.request.call_args
@@ -92,87 +107,122 @@ class ClimateTest(unittest.TestCase):
         self.assertEqual(kwargs["headers"]["Authorization"], "Bearer " + WRITE)
         self.post.close.assert_called_once()
 
-    def test_existing_grants_are_read_only_until_local_owner_opt_in(self):
+    def test_existing_grants_are_read_only_until_local_opt_in_for_room_and_owner(self):
         for service in (self.owner, self.other, self.room):
             self.assertEqual(self.names(service), ["car_status"])
             self.assertNotIn("car_climate", service.instructions)
             self.rpc({"action": "on"}, service=service, denied=True)
+            self.rpc({"confirmation_id": "a" * 16, "decision": "confirm"}, "confirm_car_climate", service, denied=True)
             self.rpc({}, "car_command_status", service, denied=True)
         self.assertFalse(self.fake.paths)
         for change in ({"confirm": 1}, {"confirm": False}, {"token": ""}, {"token": READ["token"]},
-                       {"instance": "homeagent"}, {"vehicle": "0" * 16}, {"instance": "unknown"}, {"force": True}):
+                       {"instances": []}, {"instances": ["alice", "alice"]},
+                       {"instance": "alice", "instances": ["homeagent"]},
+                       {"vehicle": "0" * 16}, {"instance": "unknown"}, {"force": True}):
             with self.subTest(change), self.assertRaises(PluginError):
                 self.enable(**change)
         result = self.enable()
         self.assertFalse(result["settings"]["readOnly"])
+        self.assertEqual(result["settings"]["climateOwners"], ["alice", "homeagent"])
         self.assertNotIn(WRITE, str(result))
-        self.assertEqual(self.names(self.owner), ["car_status", "car_climate", "car_command_status"])
-        self.assertIn("car_climate", self.owner.instructions)
-        self.assertIs(self.owner.list_tools()[1]["annotations"]["readOnlyHint"], False)
-        for service in (self.room, self.other):
-            self.assertEqual(self.names(service), ["car_status"])
-            self.rpc({"action": "on"}, service=service, denied=True)
+        for service in (self.owner, self.room):
+            self.assertEqual(self.names(service), CLIMATE_TOOLS)
+            self.assertIn("confirm_car_climate", service.instructions)
+            self.assertIs(service.list_tools()[1]["annotations"]["readOnlyHint"], True)
+            self.assertIs(service.list_tools()[2]["annotations"]["readOnlyHint"], False)
+        self.assertEqual(self.names(self.other), ["car_status"])
+        self.rpc({"action": "on"}, service=self.other, denied=True)
         self.rpc(self.permission, "enable-climate", denied=True)
         with self.assertRaises(PluginError):
             self.enable(instance="bob")
-        self.car("disable-climate", {})
+        # Partial revoke: remove alice only, room keeps control.
+        partial = self.car("disable-climate", {"instance": "alice"})
+        self.assertEqual(partial["settings"]["climateOwners"], ["homeagent"])
+        self.assertEqual(partial["settings"]["climateOwner"], "homeagent")
         self.assertEqual(self.names(self.owner), ["car_status"])
-        self.assertNotIn("car_climate", self.owner.instructions)
+        self.assertEqual(self.names(self.room), CLIMATE_TOOLS)
+        # Full revoke clears token and restores read-only.
+        self.car("disable-climate", {})
+        self.assertEqual(self.names(self.room), ["car_status"])
+        self.assertNotIn("car_climate", self.room.instructions)
         self.assertNotIn(WRITE, self.manager.path.read_text())
         self.post.request.assert_not_called()
-        self.confirm.assert_not_called()
 
-    def test_on_off_and_adjust_are_each_one_typed_front_command(self):
-        result = self.rpc_after_enable({"action": "on", "temperature": 22})
+    def test_two_step_on_off_and_adjust_work_for_both_room_and_weixin(self):
+        self.enable()
+        proposal, result = self.execute_two_step({"action": "on", "temperature": 22}, service=self.room)
+        self.assertEqual(proposal["status"], "needs_confirmation")
+        self.assertIn("打开", proposal["answer"])
+        self.assertIn("22°C", proposal["answer"])
+        self.assertIn("next_step", proposal)
         self.assert_command("on", 22)
-        self.confirm.assert_called_once()
-        self.assertIn("开启", self.confirm.call_args.args[0])
-        self.assertIn("22°C", self.confirm.call_args.args[0])
         self.assertEqual(result["status"], "submitted")
         self.assertIn("未确认", result["answer"])
         self.assertNotIn("已开启", result["answer"])
         self.assertNotIn("22", str(self.fake.states[self.entity]))
-
-    def rpc_after_enable(self, args):
-        self.enable()
-        return self.rpc(args)
+        # Confirmation token is single-use and cannot be replayed.
+        self.rpc({"confirmation_id": proposal["confirmation_id"], "decision": "confirm"},
+                 "confirm_car_climate", self.room, denied=True)
 
     def test_plain_on_uses_sensor_never_optimistic_or_default(self):
-        self.rpc_after_enable({"action": "on"})
+        self.enable()
+        proposal, _ = self.execute_two_step({"action": "on"})
         self.assert_command("on", 21)
-        self.assertIn("21°C", self.confirm.call_args.args[0])
+        self.assertIn("21°C", proposal["answer"])
 
-    def test_consent_cannot_come_from_model_or_missing_client(self):
+    def test_same_turn_premature_confirm_cancel_cross_session_and_expiry(self):
         self.enable()
         self.rpc({"action": "on", "confirm": True}, denied=True)
-        self.confirm.assert_not_called()
-        with patch.object(self.owner, "confirm_climate", None):
-            self.rpc({"action": "on"}, denied=True)
-        for decision in (False, None, 1, "yes"):
-            self.confirm.return_value = decision
-            self.assertEqual(self.rpc({"action": "on"})["status"], "cancelled")
+        # Immediate confirm (< MIN_CONFIRM_DELAY) is rejected AND invalidates the draft.
+        draft = self.rpc({"action": "on", "temperature": 22})
+        self.assertEqual(draft["status"], "needs_confirmation")
+        self.rpc({"confirmation_id": draft["confirmation_id"], "decision": "confirm"},
+                 "confirm_car_climate", denied=True)
+        with patch.object(car_climate, "MIN_CONFIRM_DELAY", 0):
+            self.rpc({"confirmation_id": draft["confirmation_id"], "decision": "confirm"},
+                     "confirm_car_climate", denied=True)
+        # Cross-instance confirm is rejected (room cannot confirm alice's draft).
+        draft2 = self.rpc({"action": "on", "temperature": 22}, service=self.owner)
+        with patch.object(car_climate, "MIN_CONFIRM_DELAY", 0):
+            self.rpc({"confirmation_id": draft2["confirmation_id"], "decision": "confirm"},
+                     "confirm_car_climate", service=self.room, denied=True)
+        # Immediate cancel succeeds without waiting and cleans up draft.
+        cancelled = self.rpc({"confirmation_id": draft2["confirmation_id"], "decision": "cancel"},
+                             "confirm_car_climate", service=self.owner)
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertFalse((self.manager.directory / "climate-pending.json").exists())
+        # Expired draft cannot be confirmed.
+        base_now = car_climate.time()
+        with patch.object(car_climate, "time", return_value=base_now):
+            draft3 = self.rpc({"action": "on", "temperature": 23}, service=self.room)
+        with patch.object(car_climate, "time", return_value=base_now + car_climate.CONFIRM_TTL + 5):
+            self.rpc({"confirmation_id": draft3["confirmation_id"], "decision": "confirm"},
+                     "confirm_car_climate", service=self.room, denied=True)
         self.assertFalse((self.manager.directory / "climate-commands.json").exists())
         self.post.request.assert_not_called()
 
     def test_recheck_permissions_and_exact_plan_after_confirmation(self):
         self.enable()
-
-        def change_target(message):
-            self.assertIn("21°C", message)
-            self.target["state"] = "25"
-            return True
-
-        self.confirm.side_effect = change_target
-        self.rpc({"action": "on"}, denied=True)
-        self.confirm.side_effect = lambda _: self.car("disable-climate", {}) and True
-        self.rpc({"action": "on", "temperature": 22}, denied=True)
+        draft = self.rpc({"action": "on"})
+        self.assertIn("21°C", draft["answer"])
+        self.target["state"] = "25"
+        with patch.object(car_climate, "MIN_CONFIRM_DELAY", 0):
+            self.rpc({"confirmation_id": draft["confirmation_id"], "decision": "confirm"},
+                     "confirm_car_climate", denied=True)
+        self.target["state"] = "21"
+        draft2 = self.rpc({"action": "on", "temperature": 22})
+        self.car("disable-climate", {})
+        with patch.object(car_climate, "MIN_CONFIRM_DELAY", 0):
+            self.rpc({"confirmation_id": draft2["confirmation_id"], "decision": "confirm"},
+                     "confirm_car_climate", denied=True)
         self.post.request.assert_not_called()
         self.assertFalse((self.manager.directory / "climate-commands.json").exists())
 
     def test_off_allows_low_battery_and_never_sets_temperature(self):
         self.switch["state"] = "on"
         self.battery["state"] = "3"
-        self.rpc_after_enable({"action": "off"})
+        self.enable()
+        self.execute_two_step({"action": "off"})
         self.assert_command("off")
 
     def test_temperature_only_requires_on_and_never_stages_a_preset(self):
@@ -182,8 +232,7 @@ class ClimateTest(unittest.TestCase):
         self.assertEqual(self.rpc({"action": "set_temperature", "temperature": 21})["status"], "unchanged")
         self.assertEqual(self.rpc({"action": "on"})["status"], "unchanged")
         self.post.request.assert_not_called()
-        self.confirm.assert_not_called()
-        self.rpc({"action": "set_temperature", "temperature": 16})
+        self.execute_two_step({"action": "set_temperature", "temperature": 16})
         self.assert_command("set_temperature", 16)
 
     def test_rejects_all_other_tools_parameters_and_types_before_read(self):
@@ -196,6 +245,10 @@ class ClimateTest(unittest.TestCase):
             self.rpc(arg, denied=True)
         for value in (True, None, "22", 22.0, 21.5, 15, 31, {}, []):
             self.rpc({"action": "on", "temperature": value}, denied=True)
+        for bad_confirm in ({}, {"confirmation_id": "bad", "decision": "confirm"},
+                            {"confirmation_id": "a" * 16, "decision": "yes"},
+                            {"confirmation_id": "a" * 16, "decision": "confirm", "extra": 1}):
+            self.rpc(bad_confirm, "confirm_car_climate", denied=True)
         for name in ("call_service", "car_wake", "climate.turn_off", "car_control", "car_refresh"):
             self.rpc({}, name, denied=True)
         self.assertFalse(self.fake.paths)
@@ -230,32 +283,43 @@ class ClimateTest(unittest.TestCase):
 
     def test_old_sessions_do_not_regain_control_after_revoke(self):
         self.enable()
+        # Revoking alice keeps homeagent's climate control intact; alice loses both read and control.
         self.car("revoke", {"instance": "alice"})
+        self.assertEqual(self.names(self.room), CLIMATE_TOOLS)
+        self.assertEqual(self.names(self.owner), [])
         new = self.grant("alice")
         self.assertEqual(self.names(new), ["car_status"])
-        self.assertEqual(self.names(self.owner), [])
+        # Revoking the last climate-authorized instance erases the control token.
+        self.car("revoke", {"instance": "homeagent"})
         self.assertNotIn(WRITE, self.manager.path.read_text())
+        self.room = self.grant("homeagent")
         self.enable()
         self.ha("disable", {})
         self.assertEqual(self.names(new), [])
+        self.assertEqual(self.names(self.room), [])
         self.assertNotIn(WRITE, self.manager.path.read_text())
 
     def test_guest_changed_channel_role_or_reassigned_owner_cannot_control(self):
         self.enable()
         self.store.set_guest_mode(True)
-        self.rpc({"action": "on"}, denied=True)
+        self.rpc({"action": "on"}, service=self.owner, denied=True)
+        self.rpc({"action": "on"}, service=self.room, denied=True)
         self.assertFalse(any(i.get("climateEligible") for i in self.manager.status()["instances"]))
+        self.assertFalse(any(i.get("climateAuthorized") for i in self.manager.status()["instances"]))
         self.store.set_guest_mode(False)
         self.agents[0]["channel"] = "unknown"
         self.manifest.write_text(json.dumps(dict(agents=self.agents)))
-        self.rpc({"action": "on"}, denied=True)
+        self.rpc({"action": "on"}, service=self.owner, denied=True)
+        # Room voice assistant remains unaffected by alice's channel change.
+        self.assertEqual(self.rpc({"action": "on", "temperature": 22}, service=self.room)["status"],
+                         "needs_confirmation")
         self.agents[0]["channel"] = "weixin"
         self.manifest.write_text(json.dumps(dict(agents=self.agents)))
         self.store.upsert_member("a", "孩子", role="child", instance_id="alice")
-        self.rpc({"action": "on"}, denied=True)
+        self.rpc({"action": "on"}, service=self.owner, denied=True)
         self.store.upsert_member("a", "车主", role="adult", instance_id=None)
         self.store.upsert_member("c", "另一人", role="parent", instance_id="alice")
-        self.rpc({"action": "on"}, denied=True)
+        self.rpc({"action": "on"}, service=self.owner, denied=True)
         self.post.request.assert_not_called()
 
     def test_preflight_rechecks_authorization_after_resolving_entity(self):
@@ -292,8 +356,10 @@ class ClimateTest(unittest.TestCase):
             self.rpc({"action": "on"}, denied=True)
         self.post.request.assert_not_called()
         self.response.status = 403
-        for _ in range(6):
-            self.assertEqual(self.rpc({"action": "on"})["status"], "rejected")
+        for idx in range(6):
+            svc = self.room if idx % 2 else self.owner
+            _, result = self.execute_two_step({"action": "on"}, service=svc)
+            self.assertEqual(result["status"], "rejected")
         self.car("disable-climate", {})
         self.enable()
         self.rpc({"action": "on"}, denied=True)
@@ -333,10 +399,9 @@ class ClimateTest(unittest.TestCase):
             write(path, text)
 
         with patch.object(car_climate, "atomic_write", side_effect=interrupted):
-            result = self.rpc({"action": "on"})
+            _, result = self.execute_two_step({"action": "on"})
             self.assertEqual(result["status"], "unknown")
-        again = self.grant("alice")
-        self.rpc({"action": "on"}, service=again, denied=True)
+        self.rpc({"action": "on"}, service=self.room, denied=True)
         self.assert_command("on", 21)
         path = self.manager.directory / "climate-commands.json"
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -345,11 +410,10 @@ class ClimateTest(unittest.TestCase):
     def test_timeout_is_unknown_never_replayed_in_another_process(self):
         self.enable()
         self.post.getresponse.side_effect = TimeoutError(WRITE)
-        result = self.rpc({"action": "on", "temperature": 22})
+        _, result = self.execute_two_step({"action": "on", "temperature": 22})
         self.assertEqual(result["status"], "unknown")
         self.assertIn("不要重发", result["answer"])
-        again = self.grant("alice")
-        self.rpc({"action": "on", "temperature": 22}, service=again, denied=True)
+        self.rpc({"action": "on", "temperature": 22}, service=self.room, denied=True)
         self.assert_command("on", 22)
         self.assertNotIn(WRITE, (self.manager.directory / "climate-commands.json").read_text())
 
@@ -359,7 +423,7 @@ class ClimateTest(unittest.TestCase):
         stamp = before.strftime("%Y-%m-%d %H:%M:%S")
         for s in (self.switch, self.target):
             s["attributes"]["上报时间"] = stamp
-        response = self.rpc({"action": "on", "temperature": 22})
+        _, response = self.execute_two_step({"action": "on", "temperature": 22})
         query = dict(command_id=response["command_id"])
         self.fake.states[self.entity].update(state="cool", attributes={"temperature": 22})
         self.switch["state"] = "on"
@@ -372,7 +436,8 @@ class ClimateTest(unittest.TestCase):
             self.assertEqual(part["status"], "partial")
             self.assertIn("开关未确认", part["answer"])
             self.switch["attributes"]["上报时间"] = (before + timedelta(seconds=40)).strftime("%Y-%m-%d %H:%M:%S")
-            self.assertEqual(self.rpc(query, "car_command_status")["status"], "confirmed")
+            # Both owner and room can query status of the active generation's command.
+            self.assertEqual(self.rpc(query, "car_command_status", service=self.room)["status"], "confirmed")
             self.switch["state"] = "off"
             self.switch["attributes"]["上报时间"] = (before + timedelta(seconds=50)).strftime("%Y-%m-%d %H:%M:%S")
             old = self.rpc(query, "car_command_status")
@@ -382,7 +447,8 @@ class ClimateTest(unittest.TestCase):
         self.post.request.assert_called_once()
 
     def test_late_matching_state_never_confirms_an_expired_command(self):
-        result = self.rpc_after_enable({"action": "on"})
+        self.enable()
+        _, result = self.execute_two_step({"action": "on"})
         self.switch["state"] = "on"
         now = datetime.now(lixiang.CST)
         later = now + timedelta(seconds=310)
@@ -414,10 +480,10 @@ class ClimateTest(unittest.TestCase):
         with patch.dict(self.battery["attributes"], 上报时间=(now - timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S")):
             self.rpc({"action": "on", "temperature": 20}, denied=True)
         self.post.request.assert_not_called()
-        result = self.rpc({"action": "on", "temperature": 20})
+        proposal, result = self.execute_two_step({"action": "on", "temperature": 20})
         self.assertEqual(result["status"], "submitted")
         self.assert_command("on", 20)
-        prompt = self.confirm.call_args.args[0]
+        prompt = proposal["answer"]
         self.assertIn("上次记录", prompt)
         self.assertIn("开关 关闭", prompt)
         self.assertIn("电量 63%", prompt)
@@ -436,12 +502,12 @@ class ClimateTest(unittest.TestCase):
         self.post.request.assert_not_called()
         # A target older than switch-on is not treated as unchanged for this run.
         with patch.dict(self.target["attributes"], 上报时间=(now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")):
-            res = self.rpc({"action": "set_temperature", "temperature": 20})
+            _, res = self.execute_two_step({"action": "set_temperature", "temperature": 20})
             self.assertEqual(res["status"], "submitted")
             self.post.reset_mock()
             (self.manager.directory / "climate-commands.json").unlink()
         # Adjusting temperature while ac_on and battery are >5 min old succeeds and confirms on target update alone.
-        res = self.rpc({"action": "set_temperature", "temperature": 21})
+        _, res = self.execute_two_step({"action": "set_temperature", "temperature": 21})
         self.assertEqual(res["status"], "submitted")
         self.assert_command("set_temperature", 21)
         self.target["state"] = "21"
@@ -458,7 +524,7 @@ class ClimateTest(unittest.TestCase):
             # Turning off after >5 min run works even with low/stale battery, and confirms despite target reverting.
             self.post.reset_mock()
             self.battery["state"] = "5"
-            off = self.rpc({"action": "off"})
+            _, off = self.execute_two_step({"action": "off"})
             self.assertEqual(off["status"], "submitted")
             self.assert_command("off")
             self.switch["state"] = "off"
@@ -477,7 +543,8 @@ class ClimateTest(unittest.TestCase):
         self.rpc({"action": "set_temperature", "temperature": 22}, denied=True)
         self.rpc({"action": "on", "temperature": 22}, denied=True)
         # Still within 24 hours, so turning off is allowed.
-        self.assertEqual(self.rpc({"action": "off"})["status"], "submitted")
+        _, off = self.execute_two_step({"action": "off"})
+        self.assertEqual(off["status"], "submitted")
         (self.manager.directory / "climate-commands.json").unlink()
         self.post.reset_mock()
         # Over 24 hours running blocks even off.

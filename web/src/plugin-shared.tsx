@@ -10,6 +10,7 @@ export type Instance = {
   cleanup: boolean
   restriction?: string
   climateEligible?: boolean
+  climateAuthorized?: boolean
 }
 export type Plugin<T> = {
   id: string
@@ -18,7 +19,7 @@ export type Plugin<T> = {
   settings: T
   instances: Instance[]
 }
-export type Params = Record<string, string | number | boolean>
+export type Params = Record<string, string | number | boolean | string[]>
 
 export async function request(action: string, params: Params = {}, target = 'home_assistant') {
   const res = await fetch(action ? '/api/plugins/' + target + '/' + action : '/api/plugins', {

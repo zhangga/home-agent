@@ -1,7 +1,8 @@
-"""Opt-in front AC for one owner grant. No scheduler, refresh, retry, or vehicle cache."""
+"""Opt-in front AC for authorized voice/personal assistants with two-step verbal/text confirmation."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -19,6 +20,8 @@ from .home_assistant import client, front_ac, lixiang
 WINDOW = 300
 RATE_WINDOW = 600
 MAX_REQUESTS = 6
+CONFIRM_TTL = 120
+MIN_CONFIRM_DELAY = 2.0
 # P3.2 on-vehicle checks showed ac_on and battery_level report on change, not on every poll.
 # Keep 5-minute freshness for post-command confirmation and unspecified-temp defaults, while
 # bounding unchanged preflight signals so overnight parking and >5 min runs still work safely.
@@ -27,24 +30,42 @@ AC_ADJUST_MAX_AGE = 2 * 3600
 AC_ON_MAX_AGE = 24 * 3600
 BATTERY_MAX_AGE = 7 * 86400
 ACTIONS = ("on", "off", "set_temperature")
-INSTRUCTIONS = """你是理想 i6 车主的个人助手。只根据本次指令选用一个工具。问状态用 car_status，追问前一次是否生效用 car_command_status。
-明确要求操作空调才使用 car_climate。先判断有没有要求开机，有“开启、打开、开到”就用 on，包括同时指定温度。只调温用 set_temperature。关闭用 off。
-例如打开到 19 度传 {"action":"on","temperature":19}，调至 26 度传 {"action":"set_temperature","temperature":26}，关掉传 {"action":"off"}。
-调用一次后原样返回 answer，不能宣称已执行或重发。"""
+_INSTANCE = re.compile(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}")
+INSTRUCTIONS = """你已获得理想 i6 前排空调控制授权。问车况用 car_status，追问前一次是否生效用 car_command_status。
+明确要求操作空调时，先调用一次 car_climate 生成待确认请求：开启（含开启并设温）用 on，只调温用 set_temperature，关闭用 off。
+例如打开到 22 度传 {"action":"on","temperature":22}，调至 24 度传 {"action":"set_temperature","temperature":24}，关掉传 {"action":"off"}。
+收到 status="needs_confirmation" 后，必须立刻停止调用工具，直接把 answer 复述给用户并等待用户下一轮明确回复，严禁在同一轮自行调用 confirm_car_climate。
+用户下一轮明确同意后，调用 confirm_car_climate({"confirmation_id":"...","decision":"confirm"})；用户拒绝或取消时传 decision="cancel"。
+调用提交后按 answer 回答，不能宣称车辆已执行，禁止重发。"""
 TOOLS = [{
     "name": "car_climate",
     "description": (
-        "打开、关闭或调整理想 i6 前排空调，限车主明确要求操作时调用一次。"
-        '例如「开空调到 23 度」传 {"action":"on","temperature":23}，只说开启可省略 temperature。'
-        '「关空调」传 {"action":"off"}。「调到 21 度」传 {"action":"set_temperature","temperature":21}。'
-        "只调温不会开机。不能选择模式或唤醒。按 answer 回答，提交后不能宣称已生效，禁止重发。"
+        "发起理想 i6 前排空调操作前的检查与两步确认（不会立即向车辆发送指令）。限用户明确要求开关或调温时调用。"
+        '例如「开空调到 22 度」传 {"action":"on","temperature":22}，只说开启可省略 temperature。'
+        '「关空调」传 {"action":"off"}。「调到 24 度」传 {"action":"set_temperature","temperature":24}。'
+        "只调温不会开机。返回 needs_confirmation 后必须先向用户复述 answer 并等待下一轮确认，严禁同一轮自行调用 confirm_car_climate。"
     ),
-    "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+    "annotations": {"readOnlyHint": True},
     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action"],
                     "properties": {"action": {"type": "string", "enum": list(ACTIONS),
                                               "description": "on 开启，off 关闭，set_temperature 只调温。"},
                                    "temperature": {"type": "integer", "minimum": 16, "maximum": 30,
                                                    "description": "整数摄氏度。仅调温时必填，关闭时省略。"}}},
+}, {
+    "name": "confirm_car_climate",
+    "description": (
+        "仅在用户下一轮明确答复确认或取消后调用一次，用于提交或取消 car_climate 生成的待确认空调操作。"
+        "严禁在未等待用户回复的同一轮中自行调用。提交后按 answer 回答，不能宣称已生效，禁止重发。"
+    ),
+    "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+    "inputSchema": {"type": "object", "additionalProperties": False,
+                    "required": ["confirmation_id", "decision"],
+                    "properties": {
+                        "confirmation_id": {"type": "string", "pattern": "^[a-f0-9]{16}$",
+                                            "description": "仅使用 car_climate 返回的 confirmation_id。"},
+                        "decision": {"type": "string", "enum": ["confirm", "cancel"],
+                                     "description": "用户明确同意传 confirm，拒绝或取消传 cancel。"},
+                    }},
 }, {
     "name": "car_command_status",
     "description": "仅当用户追问上次操作是否生效时只读核对车辆回读。查最近一条传空对象 {}。此工具无法操作空调。",
@@ -56,7 +77,7 @@ TOOLS = [{
 
 
 def owner_member(manager, aid: str) -> str | None:
-    """A personal channel and unique adult are prerequisites, never proof of ownership."""
+    """A personal WeChat channel and unique adult are prerequisites for personal instances."""
     if aid == "homeagent" or admin_agents(manager.ovsa).get(aid, {}).get("channel") != "weixin":
         return None
     try:
@@ -69,54 +90,187 @@ def owner_member(manager, aid: str) -> str | None:
     return None
 
 
+def eligible_target(manager, aid: str, voice: bool) -> tuple[bool, str | None]:
+    """Allow living-room voice assistant or a personal WeChat assistant of a unique adult."""
+    if voice:
+        return True, None
+    member = owner_member(manager, aid)
+    return (True, member) if member else (False, None)
+
+
+def _valid_entry(aid: str, entry: object) -> bool:
+    if not isinstance(aid, str) or not _INSTANCE.fullmatch(aid) or not isinstance(entry, dict):
+        return False
+    if (not isinstance(entry.get("grant"), str) or not re.fullmatch("[0-9a-f]{32}", entry["grant"])
+            or type(entry.get("voice")) is not bool):
+        return False
+    member = entry.get("member")
+    if entry["voice"]:
+        return member is None
+    return isinstance(member, str) and bool(member)
+
+
+def climate_grants(config: dict) -> dict[str, dict]:
+    """Return validated per-instance climate grants from config (empty if disabled or malformed)."""
+    ac = config.get("climate")
+    if config.get("controlDisabled") is not False or not isinstance(ac, dict):
+        return {}
+    raw = ac.get("grants")
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    if not all(_valid_entry(aid, item) for aid, item in raw.items()):
+        return {}
+    return raw
+
+
+def authorized_instances(config: dict) -> list[str]:
+    return sorted(climate_grants(config))
+
+
 def allowed(manager, config: dict, session: tuple[str, str]) -> bool:
     ac = config.get("climate")
-    if (config.get("controlDisabled") is not False or not isinstance(ac, dict)
-            or (ac.get("instance"), ac.get("grant")) != session or ac.get("vehicle") != config.get("vehicle")
+    grants = climate_grants(config)
+    aid, grant_id = session
+    entry = grants.get(aid)
+    if (not entry or entry["grant"] != grant_id or ac.get("vehicle") != config.get("vehicle")
             or not isinstance(ac.get("generation"), str) or not re.fullmatch("[0-9a-f]{32}", ac["generation"])):
         return False
+    grant = manager.read()["grants"].get(aid)
+    if not grant or not grant["active"] or grant["id"] != grant_id or grant["voice"] != entry["voice"]:
+        return False
     try:
-        return bool(client.token_value(ac.get("token")) != home_car.connection(manager)["token"]
-                    and ac.get("member") and owner_member(manager, session[0]) == ac["member"]
-                    and manager.voice_allowed())
+        if client.token_value(ac.get("token")) == home_car.connection(manager)["token"]:
+            return False
+        if not manager.voice_allowed():
+            return False
+        if entry["voice"]:
+            return True
+        return owner_member(manager, aid) == entry["member"]
     except PluginError:
         return False
 
 
+def _pending_path(manager):
+    return manager.directory / "climate-pending.json"
+
+
+def _clear_pending(manager, aids: list[str] | None = None) -> None:
+    path = _pending_path(manager)
+    if not path.exists() or path.is_symlink():
+        return
+    if aids is None:
+        path.unlink(missing_ok=True)
+        return
+    try:
+        raw = json.loads(path.read_text())
+        if not isinstance(raw, list):
+            path.unlink(missing_ok=True)
+            return
+        kept = [item for item in raw if isinstance(item, dict) and item.get("instance") not in aids]
+        if kept:
+            atomic_write(path, json.dumps(kept))
+        else:
+            path.unlink(missing_ok=True)
+    except (OSError, ValueError, TypeError):
+        path.unlink(missing_ok=True)
+
+
+def revoke_instances(manager, config: dict, aids: list[str]) -> None:
+    ac = config.get("climate")
+    if ac is None:
+        return
+    grants = ac.get("grants") if isinstance(ac, dict) else None
+    if not isinstance(grants, dict):
+        home_car.clear_climate(config)
+        _clear_pending(manager)
+        return
+    for aid in aids:
+        grants.pop(aid, None)
+    _clear_pending(manager, aids)
+    if not grants:
+        home_car.clear_climate(config)
+
+
+def _requested_instances(data: dict) -> list[str]:
+    if "instances" in data and "instance" in data:
+        raise PluginError("请只传 instances 或 instance 其中之一。")
+    if "instances" in data:
+        raw = data["instances"]
+        if not isinstance(raw, list) or not raw or any(not isinstance(a, str) or not _INSTANCE.fullmatch(a) for a in raw):
+            raise PluginError("请至少选择一个已获查车授权的助手。")
+        if len(raw) != len(set(raw)):
+            raise PluginError("助手列表包含重复项。")
+        return list(raw)
+    aid = data.get("instance")
+    if not isinstance(aid, str) or not _INSTANCE.fullmatch(aid):
+        raise PluginError("请至少选择一个已获查车授权的助手。")
+    return [aid]
+
+
 def configure(manager, config: dict, action: str, data: dict) -> dict:
-    if action == "disable-climate" and not data:
+    if action == "disable-climate":
+        if not data:
+            with manager._edit() as state:
+                if "climate" in state["config"]:
+                    home_car.clear_climate(state["config"])
+                    manager._save(state)
+                _clear_pending(manager)
+            return manager.status()
+        aid = data.get("instance")
+        if set(data) != {"instance"} or not isinstance(aid, str) or not _INSTANCE.fullmatch(aid):
+            raise PluginError("撤销单个助手空调控制时请指定有效的助手。")
         with manager._edit() as state:
             if "climate" in state["config"]:
-                home_car.clear_climate(state["config"])
+                revoke_instances(manager, state["config"], [aid])
                 manager._save(state)
         return manager.status()
-    if (action != "enable-climate" or set(data) != {"instance", "confirm", "vehicle", "token"}
+    allowed_keys = {"instance", "instances", "confirm", "vehicle", "token"}
+    if (action != "enable-climate" or not (set(data) <= allowed_keys)
+            or not ({"confirm", "vehicle", "token"} <= set(data))
             or data["confirm"] is not True or data["vehicle"] != home_car._bound(config)
             or config.get("controlDisabled") is not True or "climate" in config):
-        raise PluginError("请先停用原控制授权，核对车辆及唯一车主后单独确认。")
-    aid = data["instance"]
-    grant = manager.read()["grants"].get(aid) if isinstance(aid, str) else None
-    if not grant or grant["voice"] or not (member := owner_member(manager, aid)) or not manager.voice_allowed():
-        raise PluginError("仅允许已获查车授权的车主个人微信助手，访客模式下不可启用。")
-    session = (aid, grant["id"])
-    manager.authorized(*session)
+        raise PluginError("请先停用原控制授权，核对车辆及助手后单独确认。")
+    aids = _requested_instances(data)
+    if not manager.voice_allowed():
+        raise PluginError("访客模式下不可启用空调控制。")
+    current_grants = manager.read()["grants"]
+    entries: dict[str, dict] = {}
+    sessions: list[tuple[str, str]] = []
+    for aid in aids:
+        grant = current_grants.get(aid)
+        if not grant:
+            raise PluginError("仅允许已获查车授权的客厅或成年个人微信助手启用空调控制。")
+        ok, member = eligible_target(manager, aid, grant["voice"])
+        if not ok:
+            raise PluginError("仅允许已获查车授权的客厅或成年个人微信助手启用空调控制。")
+        session = (aid, grant["id"])
+        manager.authorized(*session)
+        entries[aid] = dict(grant=grant["id"], voice=grant["voice"], member=member)
+        sessions.append(session)
     token = client.token_value(data["token"])
     if token == home_car.connection(manager)["token"]:
         raise PluginError("控制需使用独立的 HA 令牌，不能沿用查询令牌。")
     # Arming performs GET/registry checks only. Never use a command as a permission probe.
-    reader, parent = home_car._reader(manager, config, session)
+    reader, parent = home_car._reader(manager, config, sessions[0])
     reader.resolve(config["vehicle"])
     front_ac.resolve(reader, config["vehicle"], token)
     with manager.parent._edit(), manager._edit() as state:
-        manager.authorized(*session)
+        for aid, session in zip(aids, sessions):
+            manager.authorized(*session)
+            ok, member = eligible_target(manager, aid, entries[aid]["voice"])
+            if not ok or member != entries[aid]["member"]:
+                raise PluginError("授权期间身份或连接发生变化，请重新核对。")
         reader.authorize()
-        if member != owner_member(manager, aid) or not manager.voice_allowed() or token == parent["token"]:
+        if not manager.voice_allowed() or token == parent["token"]:
             raise PluginError("授权期间身份或连接发生变化，请重新核对。")
         state["config"].update(controlDisabled=False, climate=dict(
-            instance=aid, grant=grant["id"], member=member, generation=secrets.token_hex(16),
-            vehicle=config["vehicle"], token=token,
+            generation=secrets.token_hex(16),
+            vehicle=config["vehicle"],
+            token=token,
+            grants=entries,
         ))
         manager._save(state)
+        _clear_pending(manager)
     return manager.status()
 
 
@@ -234,6 +388,56 @@ def _read(path, now: float) -> list[dict]:
         raise PluginError("无法确认最近的空调请求，已停止操作。") from None
 
 
+def _entity_hash(entity: str) -> str:
+    return hashlib.sha256(entity.encode()).hexdigest()[:16]
+
+
+def _read_pending(path, now: float) -> list[dict]:
+    # Short-lived confirmation drafts only. No credentials, raw entity IDs, or vehicle data.
+    try:
+        if path.is_symlink():
+            raise ValueError
+        if not path.exists():
+            return []
+        raw = json.loads(path.read_text())
+        if not isinstance(raw, list):
+            raise ValueError
+        kept = []
+        for p in raw:
+            if (not isinstance(p, dict) or type(p.get("created")) not in (int, float)
+                    or not math.isfinite(p["created"]) or not 0 < p["created"] <= now
+                    or not re.fullmatch("[a-f0-9]{16}", str(p.get("id")))
+                    or not _INSTANCE.fullmatch(str(p.get("instance")))
+                    or not re.fullmatch("[0-9a-f]{32}", str(p.get("grant")))
+                    or not re.fullmatch("[0-9a-f]{32}", str(p.get("generation")))
+                    or not re.fullmatch("[a-f0-9]{16}", str(p.get("vehicle")))
+                    or not re.fullmatch("[a-f0-9]{16}", str(p.get("entity_hash")))
+                    or p.get("action") not in ACTIONS
+                    or p.get("requested_action") not in ACTIONS):
+                continue
+            temp = p.get("temperature")
+            if p["action"] == "off":
+                if temp is not None:
+                    continue
+            elif type(temp) is not int or not 16 <= temp <= 30:
+                continue
+            req_temp = p.get("requested_temperature")
+            if req_temp is not None and (type(req_temp) is not int or not 16 <= req_temp <= 30):
+                continue
+            if now - p["created"] <= CONFIRM_TTL:
+                kept.append(p)
+        return kept
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
+        return []
+
+
+def _save_pending(path, entries: list[dict]) -> None:
+    if entries:
+        atomic_write(path, json.dumps(entries))
+    else:
+        path.unlink(missing_ok=True)
+
+
 def _observe(command, snapshot, entries, path):
     # Only a complete match is final. Combining partial reports across reads could mask a reversal.
     if command["status"] == "confirmed":
@@ -286,8 +490,8 @@ def _prepare(manager, config, session, args, entries, path):
 
 def _question(plan, snapshot):
     action, temp, _ = plan
-    requested = {"on": f"开启并设为 {temp}°C", "off": "关闭",
-                 "set_temperature": f"将设定温度调至 {temp}°C（保持开启）"}[action]
+    requested = {"on": f"打开理想 i6 前排空调并设为 {temp}°C", "off": "关闭理想 i6 前排空调",
+                 "set_temperature": f"将理想 i6 前排空调设定温度调至 {temp}°C（保持开启）"}[action]
     signals = snapshot["signals"]
     notes = []
     switch, battery = signals["ac_on"], signals["battery_level"]
@@ -296,14 +500,14 @@ def _question(plan, snapshot):
     if action != "off" and battery["quality"] == "stale":
         notes.append(f"电量 {battery['value']}%（{battery['reportedAt'][:16].replace('T', ' ')}）")
     basis = f"上次记录：{'，'.join(notes)}。" if notes else ""
-    return f"理想 i6 前排空调 · {requested}。{basis}确认后将提交这一次车辆操作。若只想查车况，请取消。"
+    return f"确认要{requested}吗？{basis}确认请回复「确认」，不想操作请说「取消」。"
 
 
-def _submit(config, args, entries, path, authorize, plan, reader, parent):
+def _submit(config, requested_temp, entries, path, authorize, plan, reader, parent):
     ac, vehicle = config["climate"], config["vehicle"]
     action, temp, entity = plan
     command = dict(id=secrets.token_hex(8), generation=ac["generation"], vehicle=vehicle,
-                   issued=time(), action=action, temperature=args.get("temperature"), status="unknown")
+                   issued=time(), action=action, temperature=requested_temp, status="unknown")
     entries.append(command)
     authorize()
     # Record uncertainty before the only POST. A crash cannot turn a possibly sent request into a retry.
@@ -325,7 +529,16 @@ def _submit(config, args, entries, path, authorize, plan, reader, parent):
     return {"command_id": command["id"], "status": result, "answer": answer}
 
 
-def call(manager, config, name, session, args, *, confirm=None):
+def _validate_confirm(args: dict) -> tuple[str, str]:
+    cid, decision = args.get("confirmation_id"), args.get("decision")
+    if (set(args) != {"confirmation_id", "decision"}
+            or not isinstance(cid, str) or not re.fullmatch("[a-f0-9]{16}", cid)
+            or decision not in ("confirm", "cancel")):
+        raise PluginError("确认参数无效，请提供 confirmation_id 及 confirm 或 cancel。")
+    return cid, decision
+
+
+def call(manager, config, name, session, args):
     def authorize():
         manager.authorized(*session)
         manager.require_current(config, session)
@@ -335,35 +548,78 @@ def call(manager, config, name, session, args, *, confirm=None):
     authorize()
     if name == "car_climate":
         _validate(args)
-        if confirm is None:
-            raise PluginError("客户端无法逐次确认，未操作。")
+    elif name == "confirm_car_climate":
+        cid, decision = _validate_confirm(args)
     elif name != "car_command_status":
         raise PluginError("不支持此操作。")
     try:
         path = manager.directory / "climate-commands.json"
+        pending_path = _pending_path(manager)
         with manager._edit(".climate.lock"):
             authorize()
-            entries = _read(path, time())
+            now = time()
+            entries = _read(path, now)
             if name == "car_command_status":
                 result = _status(manager, config, session, args, entries, path)
                 authorize()
                 return json.dumps(result, ensure_ascii=False)
-            proposed, snapshot, _, _ = _prepare(manager, config, session, args, entries, path)
-            authorize()
-            if proposed is None:
-                return json.dumps({"status": "unchanged", "answer": "最近的车辆上报已符合要求，未下发指令。"
-                                   + home_car._answer(snapshot)}, ensure_ascii=False)
-        # An MCP client form, never a model-provided tool argument. Hold no locks while the user decides.
-        if confirm(_question(proposed, snapshot)) is not True:
-            return json.dumps({"status": "cancelled", "answer": "未收到本次操作的确认，未提交。请勿重发。"},
-                              ensure_ascii=False)
-        with manager._edit(".climate.lock"):
-            authorize()
-            entries = _read(path, time())
-            plan, _, reader, parent = _prepare(manager, config, session, args, entries, path)
-            if plan != proposed:
+            if name == "car_climate":
+                proposed, snapshot, _, _ = _prepare(manager, config, session, args, entries, path)
+                authorize()
+                if proposed is None:
+                    return json.dumps({"status": "unchanged", "answer": "最近的车辆上报已符合要求，未下发指令。"
+                                       + home_car._answer(snapshot)}, ensure_ascii=False)
+                aid, grant_id = session
+                pending = [p for p in _read_pending(pending_path, now) if p["instance"] != aid]
+                action, temp, entity = proposed
+                draft = dict(
+                    id=secrets.token_hex(8),
+                    instance=aid,
+                    grant=grant_id,
+                    generation=config["climate"]["generation"],
+                    vehicle=config["vehicle"],
+                    action=action,
+                    temperature=temp,
+                    requested_action=args["action"],
+                    requested_temperature=args.get("temperature"),
+                    entity_hash=_entity_hash(entity),
+                    created=now,
+                )
+                pending.append(draft)
+                _save_pending(pending_path, pending)
+                return json.dumps({
+                    "status": "needs_confirmation",
+                    "confirmation_id": draft["id"],
+                    "expires_in_seconds": CONFIRM_TTL,
+                    "answer": _question(proposed, snapshot),
+                    "next_step": (
+                        "请立即停止工具调用，直接向用户复述 answer 并等待用户下一轮明确回复。"
+                        "严禁在同一轮自行调用 confirm_car_climate。"
+                    ),
+                }, ensure_ascii=False)
+            # name == "confirm_car_climate"
+            aid, grant_id = session
+            pending = _read_pending(pending_path, now)
+            match = next((p for p in pending if p["id"] == cid and p["instance"] == aid
+                          and p["grant"] == grant_id and p["generation"] == config["climate"]["generation"]
+                          and p["vehicle"] == config["vehicle"]), None)
+            if not match:
+                raise PluginError("待确认的空调操作不存在、已过期或不属于当前会话，未执行。如需操作请重新发起。")
+            # Consume atomically before acting so one confirmation can never be replayed.
+            _save_pending(pending_path, [p for p in pending if p["id"] != cid])
+            if decision == "cancel":
+                return json.dumps({"status": "cancelled", "answer": "已取消本次空调操作，未下发指令。"},
+                                  ensure_ascii=False)
+            if now - match["created"] < MIN_CONFIRM_DELAY:
+                raise PluginError("尚未等待用户回复确认，已作废本次待确认请求。请先向用户复述并等其下一轮确认后重新发起。")
+            req_args = {"action": match["requested_action"]}
+            if match["requested_temperature"] is not None:
+                req_args["temperature"] = match["requested_temperature"]
+            plan, _, reader, parent = _prepare(manager, config, session, req_args, entries, path)
+            if (plan is None or plan[0] != match["action"] or plan[1] != match["temperature"]
+                    or _entity_hash(plan[2]) != match["entity_hash"]):
                 raise PluginError("确认期间车辆状态或空调实体已变化，未操作。")
-            result = _submit(config, args, entries, path, authorize, plan, reader, parent)
+            result = _submit(config, match["requested_temperature"], entries, path, authorize, plan, reader, parent)
             authorize()
             return json.dumps(result, ensure_ascii=False)
     except client.Problem:
