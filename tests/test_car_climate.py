@@ -461,18 +461,23 @@ class ClimateTest(unittest.TestCase):
             self.rpc({"command_id": result["command_id"]}, "car_command_status", denied=True)
         self.assert_command("on", 21)
 
-    def test_overnight_stale_switch_and_battery_allow_explicit_temp_on_only(self):
+    def test_overnight_stale_switch_target_and_battery_allow_plain_and_explicit_on(self):
         self.enable()
         now = datetime.now(lixiang.CST).replace(microsecond=0)
         self.switch["attributes"]["上报时间"] = (now - timedelta(hours=12)).strftime("%Y-%m-%d %H:%M:%S")
         self.battery["attributes"]["上报时间"] = (now - timedelta(hours=6, minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
         self.target["attributes"]["上报时间"] = (now - timedelta(days=2, hours=12)).strftime("%Y-%m-%d %H:%M:%S")
-        # Omitted temperature still refuses an old target temperature.
-        self.rpc({"action": "on"}, denied=True)
+        # Omitted temperature still refuses undated, non-integer, or >30-day target temperature.
+        with patch.dict(self.target["attributes"], 上报时间=""):
+            self.rpc({"action": "on"}, denied=True)
+        with patch.dict(self.target["attributes"], 上报时间=(now - timedelta(days=31)).strftime("%Y-%m-%d %H:%M:%S")):
+            self.rpc({"action": "on"}, denied=True)
+        with patch.dict(self.target, state="21.5"):
+            self.rpc({"action": "on"}, denied=True)
         # Low battery still blocks even when battery report is within 7 days.
         with patch.dict(self.battery, state="14"):
             self.rpc({"action": "on", "temperature": 20}, denied=True)
-        # Undated or over-limit reports remain blocked.
+        # Undated or over-limit switch/battery reports remain blocked.
         with patch.dict(self.switch["attributes"], 上报时间=""):
             self.rpc({"action": "on", "temperature": 20}, denied=True)
         with patch.dict(self.switch["attributes"], 上报时间=(now - timedelta(days=31)).strftime("%Y-%m-%d %H:%M:%S")):
@@ -480,13 +485,22 @@ class ClimateTest(unittest.TestCase):
         with patch.dict(self.battery["attributes"], 上报时间=(now - timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S")):
             self.rpc({"action": "on", "temperature": 20}, denied=True)
         self.post.request.assert_not_called()
-        proposal, result = self.execute_two_step({"action": "on", "temperature": 20})
+        # Omitted temperature uses the car's current valid set temp (even when stale within 30 days)
+        # and confirms on switch-on alone without requiring ac_set_temp to change.
+        proposal, result = self.execute_two_step({"action": "on"})
         self.assertEqual(result["status"], "submitted")
-        self.assert_command("on", 20)
+        self.assert_command("on", 21)
         prompt = proposal["answer"]
+        self.assertIn("当前设定温度 21°C", prompt)
         self.assertIn("上次记录", prompt)
         self.assertIn("开关 关闭", prompt)
         self.assertIn("电量 63%", prompt)
+        self.switch["state"] = "on"
+        with patch.object(lixiang, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = now + timedelta(seconds=60)
+            self.switch["attributes"]["上报时间"] = (now + timedelta(seconds=20)).strftime("%Y-%m-%d %H:%M:%S")
+            confirmed = self.rpc({"command_id": result["command_id"]}, "car_command_status")
+            self.assertEqual(confirmed["status"], "confirmed")
 
     def test_running_over_five_minutes_supports_adjust_confirm_and_off(self):
         self.enable()
@@ -555,3 +569,95 @@ class ClimateTest(unittest.TestCase):
         self.switch["attributes"]["上报时间"] = (now - timedelta(days=31)).strftime("%Y-%m-%d %H:%M:%S")
         self.rpc({"action": "off"}, denied=True)
         self.post.request.assert_not_called()
+
+    def test_off_is_not_blocked_by_unconfirmed_on_or_adjust_but_duplicate_off_is_blocked(self):
+        self.enable()
+        now = datetime.now(lixiang.CST).replace(microsecond=0)
+        self.switch["attributes"]["上报时间"] = (now - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        self.target["state"] = "19"
+        self.target["attributes"]["上报时间"] = (now - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        # Turn on with explicit 20°C; vehicle reports ac_on=on but target remains 19°C (partial).
+        _, on_res = self.execute_two_step({"action": "on", "temperature": 20})
+        self.assertEqual(on_res["status"], "submitted")
+        self.switch["state"] = "on"
+        self.switch["attributes"]["上报时间"] = (now + timedelta(seconds=5)).strftime("%Y-%m-%d %H:%M:%S")
+        with patch.object(lixiang, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = now + timedelta(seconds=30)
+            self.assertEqual(self.rpc({"command_id": on_res["command_id"]}, "car_command_status")["status"], "partial")
+            # Duplicate on / adjust remain blocked while the previous command is unconfirmed.
+            self.rpc({"action": "set_temperature", "temperature": 21}, denied=True)
+            # Turning off is allowed immediately once HA sees ac_on == on.
+            self.post.reset_mock()
+            _, off_res = self.execute_two_step({"action": "off"})
+            self.assertEqual(off_res["status"], "submitted")
+            self.assert_command("off")
+            # A second duplicate off while the first off is still unconfirmed remains blocked.
+            self.rpc({"action": "off"}, denied=True)
+
+    def test_dispatcher_announces_room_and_pushes_owner_notice_on_confirm_and_timeout(self):
+        from home_agent.home_delivery import HouseholdDispatcher
+
+        (self.manager.ovsa / "data" / "alice").mkdir(parents=True)
+        announced = []
+        dispatcher = HouseholdDispatcher(
+            self.store, ovsa_dir=self.manager.ovsa, on_room_announce=announced.append, weather_fetcher=None,
+        )
+        # Before any climate command exists, dispatcher does not touch HA at all.
+        self.fake.paths.clear()
+        self.assertEqual(dispatcher.tick()["car_climate_notified"], 0)
+        self.assertFalse(self.fake.paths)
+
+        self.enable()
+        before = datetime.now(lixiang.CST).replace(microsecond=0)
+        for s in (self.switch, self.target):
+            s["attributes"]["上报时间"] = (before - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+        _, on_res = self.execute_two_step({"action": "on"})
+        self.assertEqual(on_res["status"], "submitted")
+        # Still pending -> zero notifications.
+        dispatcher._car_next_check = 0.0
+        self.assertEqual(dispatcher.tick()["car_climate_notified"], 0)
+        self.assertEqual(announced, [])
+        # Vehicle confirms switch on -> announces to room AND writes owner-notice for alice (never shared relays).
+        self.switch["state"] = "on"
+        with patch.object(lixiang, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = before + timedelta(seconds=60)
+            self.switch["attributes"]["上报时间"] = (before + timedelta(seconds=10)).strftime("%Y-%m-%d %H:%M:%S")
+            dispatcher._car_next_check = 0.0
+            self.assertEqual(dispatcher.tick()["car_climate_notified"], 1)
+        self.assertEqual(len(announced), 1)
+        self.assertIn("已确认开启", announced[0])
+        notice = self.manager.ovsa / "data/alice/owner-notices" / f"car-climate-{on_res['command_id']}.json"
+        self.assertTrue(notice.is_file())
+        payload = json.loads(notice.read_text())
+        self.assertEqual(payload["kind"], "car_climate")
+        self.assertIn("已确认开启", payload["text"])
+        for secret in (READ["token"], WRITE, self.vehicle, self.entity):
+            self.assertNotIn(secret, payload["text"])
+        # Shared relays table stays empty (owner-notices only).
+        self.assertEqual(self.store.list_recent_relays(), [])
+        # Subsequent ticks are strictly idle: no duplicate notice and no HA GETs.
+        self.fake.paths.clear()
+        dispatcher._car_next_check = 0.0
+        self.assertEqual(dispatcher.tick()["car_climate_notified"], 0)
+        self.assertFalse(self.fake.paths)
+        self.assertEqual(len(announced), 1)
+
+        # Partial on + explicit temp -> after 5-min timeout reports switch-on + unconfirmed temp.
+        self.switch["state"] = "off"
+        self.switch["attributes"]["上报时间"] = (before - timedelta(seconds=5)).strftime("%Y-%m-%d %H:%M:%S")
+        self.target["state"] = "19"
+        self.target["attributes"]["上报时间"] = (before - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        _, on2 = self.execute_two_step({"action": "on", "temperature": 22})
+        self.switch["state"] = "on"
+        self.switch["attributes"]["上报时间"] = (before + timedelta(seconds=15)).strftime("%Y-%m-%d %H:%M:%S")
+        later = before + timedelta(seconds=360)
+        with patch.object(lixiang, "datetime", wraps=datetime) as clock, patch.object(car_climate, "time", return_value=later.timestamp()):
+            clock.now.return_value = later
+            dispatcher._car_next_check = 0.0
+            self.assertEqual(dispatcher.tick()["car_climate_notified"], 1)
+        self.assertEqual(len(announced), 2)
+        self.assertIn("已开启", announced[1])
+        self.assertIn("未确认变更为 22°C", announced[1])
+        notice2 = self.manager.ovsa / "data/alice/owner-notices" / f"car-climate-{on2['command_id']}.json"
+        self.assertTrue(notice2.is_file())
+        self.assertIn("未确认变更为 22°C", json.loads(notice2.read_text())["text"])

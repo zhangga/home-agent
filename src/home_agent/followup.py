@@ -88,8 +88,8 @@ def prepare_followup_weights() -> np.ndarray:
 
 
 _FOLLOWUP_PROMPT = """你是客厅语音助手的追问判断器。根据上一轮问答，判断刚听到的新话语是不是对助手说的。只输出数字：
-0 = 无关：家人互相聊天、自言自语、感叹（如“哇九点”“真不错”）、工作生活旁白、个人经历陈述（如“我也去过那儿”）、未说完的碎句，或只是复述助手刚才的话，没有向助手提问或发指令。
-1 = 继续追问：明确接着上一轮向助手提问，或直接向助手发指令（如“再说一遍”“发给我”“发我微信吧”“换一个”“那明天呢”“风大吗”）。
+0 = 无关：家人互相聊天、自言自语、感叹（如“哇九点”“真不错”）、工作生活旁白、个人经历陈述（如“我也去过那儿”）、未说完的碎句，或只是复述助手刚才的话，没有向助手提问、发指令或回答助手的问题。
+1 = 继续追问或回应助手：明确接着上一轮向助手提问、发指令（如“再说一遍”“发给我”“发我微信吧”“换一个”“那明天呢”“风大吗”），或直接回答助手上一轮提出的问题或确认请求（如助手刚问“确认要……吗？”或“需要……吗？”，新话语说“确认”“好的”“好”“开吧”“关吧”“取消”“算了”“不用了”）。
 2 = 纠正改口：必须明确指出助手听错/答错，或带明确否定改口说明自己原本想问什么（如“不对，我问的是X”“不是X，是Y”“我说错了”）。没有明确否定改口的陈述句不要输出2。
 不确定一律输出0。"""
 _FOLLOWUP_EXAMPLES = (
@@ -107,6 +107,10 @@ _FOLLOWUP_EXAMPLES = (
     ("明天天气怎么样？", "明天有雨，出门带伞。", "那适合带孩子去公园吗？", 1),
     ("明天天气怎么样？", "明天有雨，出门带伞。", "不是明天，我说的是周六。", 2),
     ("今天有什么安排？", "上午开会，下午接孩子。", "感觉现在这个反应挺快的，它主要。", 0),
+    ("帮我把车里空调打开。", "确认要按当前设定温度打开前排空调吗？确认请回复确认，取消请说取消。", "确认。", 1),
+    ("帮我把车里空调打开。", "确认要按当前设定温度打开前排空调吗？确认请回复确认，取消请说取消。", "好的，开吧。", 1),
+    ("帮我把车里空调打开。", "确认要按当前设定温度打开前排空调吗？确认请回复确认，取消请说取消。", "算了，不用了。", 1),
+    ("帮我把车里空调打开。", "确认要按当前设定温度打开前排空调吗？确认请回复确认，取消请说取消。", "妈妈你过来吃饭吧。", 0),
 )
 _CLASS_LABELS = {"0": "ignore", "1": "follow", "2": "correct"}
 
@@ -135,7 +139,7 @@ def _classify_followup(question: str, answer: str, utterance: str) -> str | None
         "think": False,
         "stream": False,
         "options": {"temperature": 0, "num_predict": 5, "num_ctx": 2048},
-    }, timeout=5)
+    }, timeout=7)
     if not isinstance(result, dict) or result.get("done") is not True:
         return None
     message = result.get("message")
@@ -156,6 +160,14 @@ def warm_followup_models(cancelled: Callable[[], bool]) -> bool:
     return _classify_followup(question, answer, utterance) is not None
 
 
+def expects_reply(answer: str) -> bool:
+    """True when the assistant's recent reply asks a question or requests confirmation."""
+    if not answer:
+        return False
+    recent = answer[-320:]
+    return "？" in recent or "?" in recent or "请确认" in recent or "请回复" in recent
+
+
 def judge_followup(question: str, answer: str, utterance: str) -> str:
     if not question or not utterance or len(utterance) > 160:
         return "ignore"
@@ -164,13 +176,14 @@ def judge_followup(question: str, answer: str, utterance: str) -> str:
     topic = max(spoken @ part for part in context)
     continuation, follow, correction, aside = spoken @ weights
     related = continuation + follow
+    asking = expects_reply(answer)
 
     # Stage 1: fast local embedding screen rejects clear echoes and side speech.
+    # When the assistant just asked a question or requested confirmation, short
+    # replies like "确认"/"好的"/"取消" share few words with the prompt and need
+    # Stage 2's full context rather than a static speech-act gate.
     if topic >= 0.94:
         return "ignore"
-    if aside >= 0.60 and aside > related + 0.15 and aside > correction + 0.15:
-        return "ignore"
-
     maybe_correct = correction >= 0.18 and (topic >= 0.48 or (topic >= 0.30 and aside < 0.25))
     maybe_follow = (
         continuation >= 0.40
@@ -178,12 +191,15 @@ def judge_followup(question: str, answer: str, utterance: str) -> str:
         or (topic >= 0.38 and related >= 0.38 and related > aside + 0.10)
         or (topic >= 0.62 and related >= 0.22)
     )
-    if not (maybe_correct or maybe_follow):
-        return "ignore"
+    if not asking:
+        if aside >= 0.60 and aside > related + 0.15 and aside > correction + 0.15:
+            return "ignore"
+        if not (maybe_correct or maybe_follow):
+            return "ignore"
 
     # Stage 2: contextual confirmation with local qwen3:1.7b prevents unrelated
     # remarks from hijacking the turn just because their embedding looks active.
     verdict = _classify_followup(question, answer, utterance) or "ignore"
     if verdict == "correct" and not maybe_correct and correction < 0.15:
-        return "follow" if maybe_follow else "ignore"
+        return "follow" if (maybe_follow or asking) else "ignore"
     return verdict

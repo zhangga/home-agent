@@ -32,8 +32,8 @@ BATTERY_MAX_AGE = 7 * 86400
 ACTIONS = ("on", "off", "set_temperature")
 _INSTANCE = re.compile(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}")
 INSTRUCTIONS = """你已获得理想 i6 前排空调控制授权。问车况用 car_status，追问前一次是否生效用 car_command_status。
-明确要求操作空调时，先调用一次 car_climate 生成待确认请求：开启（含开启并设温）用 on，只调温用 set_temperature，关闭用 off。
-例如打开到 22 度传 {"action":"on","temperature":22}，调至 24 度传 {"action":"set_temperature","temperature":24}，关掉传 {"action":"off"}。
+明确要求操作空调时，先调用一次 car_climate 生成待确认请求：开启用 on，只调温用 set_temperature，关闭用 off。
+只说打开空调、未指定温度时直接传 {"action":"on"}（自动沿用车辆当前设定温度，不要向用户追问温度）；指定温度时传 {"action":"on","temperature":22}；只调温传 {"action":"set_temperature","temperature":24}；关掉传 {"action":"off"}。
 收到 status="needs_confirmation" 后，必须立刻停止调用工具，直接把 answer 复述给用户并等待用户下一轮明确回复，严禁在同一轮自行调用 confirm_car_climate。
 用户下一轮明确同意后，调用 confirm_car_climate({"confirmation_id":"...","decision":"confirm"})；用户拒绝或取消时传 decision="cancel"。
 调用提交后按 answer 回答，不能宣称车辆已执行，禁止重发。"""
@@ -41,8 +41,9 @@ TOOLS = [{
     "name": "car_climate",
     "description": (
         "发起理想 i6 前排空调操作前的检查与两步确认（不会立即向车辆发送指令）。限用户明确要求开关或调温时调用。"
-        '例如「开空调到 22 度」传 {"action":"on","temperature":22}，只说开启可省略 temperature。'
-        '「关空调」传 {"action":"off"}。「调到 24 度」传 {"action":"set_temperature","temperature":24}。'
+        '只说「打开空调」未提温度时直接传 {"action":"on"}，自动沿用车辆当前设定温度，无需追问温度；'
+        '「开空调到 22 度」传 {"action":"on","temperature":22}；'
+        '「关空调」传 {"action":"off"}；「调到 24 度」传 {"action":"set_temperature","temperature":24}。'
         "只调温不会开机。返回 needs_confirmation 后必须先向用户复述 answer 并等待下一轮确认，严禁同一轮自行调用 confirm_car_climate。"
     ),
     "annotations": {"readOnlyHint": True},
@@ -327,8 +328,8 @@ def _plan(args: dict, snapshot: dict) -> tuple[str, int | None] | None:
         raise PluginError("电量低于 15% 或缺少 7 天内有效电量上报，未开启或调温。")
     if temp is None:
         temp = target["value"]
-        if target["quality"] != "fresh" or type(temp) is not int:
-            raise PluginError("没有可靠的最近设温，请明确指定 16–30°C 的整数温度。")
+        if not _within(target, AC_OFF_MAX_AGE) or type(temp) is not int or not 16 <= temp <= 30:
+            raise PluginError("缺少车辆当前的有效设定温度，请明确指定 16–30°C 的整数温度。")
     return ("set_temperature" if running else "on", temp)
 
 
@@ -379,7 +380,8 @@ def _read(path, now: float) -> list[dict]:
                     or not math.isfinite(c["issued"]) or not 0 < c["issued"] <= now
                     or not re.fullmatch("[a-f0-9]{16}", c["id"]) or not re.fullmatch("[a-f0-9]{16}", c["vehicle"])
                     or not re.fullmatch("[a-f0-9]{32}", c["generation"])
-                    or c["status"] not in ("unknown", "submitted", "rejected", "confirmed")):
+                    or c["status"] not in ("unknown", "submitted", "rejected", "confirmed")
+                    or type(c.get("notified", False)) is not bool):
                 raise ValueError
             _validate({"action": c["action"]} if c["temperature"] is None else
                       {"action": c["action"], "temperature": c["temperature"]})
@@ -438,7 +440,7 @@ def _save_pending(path, entries: list[dict]) -> None:
         path.unlink(missing_ok=True)
 
 
-def _observe(command, snapshot, entries, path):
+def _observe(command, snapshot, entries, path, *, mark_notified: bool = False):
     # Only a complete match is final. Combining partial reports across reads could mask a reversal.
     if command["status"] == "confirmed":
         return "confirmed", "该请求此前已由车辆新上报确认。以下为最近车况"
@@ -447,6 +449,8 @@ def _observe(command, snapshot, entries, path):
     result, detail = _evidence(command, snapshot)
     if result == "confirmed":
         command["status"] = result
+        if mark_notified:
+            command["notified"] = True
         atomic_write(path, json.dumps(entries))
     return result, detail
 
@@ -463,7 +467,7 @@ def _status(manager, config, session, args, entries, path):
     if command["status"] == "rejected":
         return {"command_id": command["id"], "status": "rejected", "answer": "HA 已拒绝请求，不要重发。"}
     snapshot = home_car._status(manager, config, {"fields": ["climate"]}, session)
-    result, detail = _observe(command, snapshot, entries, path)
+    result, detail = _observe(command, snapshot, entries, path, mark_notified=True)
     tip = "。" if result == "confirmed" else "。请在理想 App 核对，不要重发。"
     return {"command_id": command["id"], "status": result,
             "answer": detail + tip + home_car._answer(snapshot), "signals": snapshot["signals"]}
@@ -479,6 +483,8 @@ def _prepare(manager, config, session, args, entries, path):
     for c in entries:
         if c["vehicle"] == vehicle and c["status"] not in ("rejected", "confirmed") and time() - c["issued"] < WINDOW:
             if _observe(c, snapshot, entries, path)[0] != "confirmed":
+                if args["action"] == "off" and c["action"] != "off":
+                    continue
                 raise PluginError("上一条空调指令仍未确认，请查询结果，不要重发。")
     plan = _plan(args, snapshot)
     if plan is None:
@@ -488,10 +494,15 @@ def _prepare(manager, config, session, args, entries, path):
     return (*plan, entity), snapshot, reader, parent
 
 
-def _question(plan, snapshot):
+def _question(plan, snapshot, requested_temp=None):
     action, temp, _ = plan
-    requested = {"on": f"打开理想 i6 前排空调并设为 {temp}°C", "off": "关闭理想 i6 前排空调",
-                 "set_temperature": f"将理想 i6 前排空调设定温度调至 {temp}°C（保持开启）"}[action]
+    if action == "on":
+        requested = (f"打开理想 i6 前排空调并设为 {temp}°C" if requested_temp is not None
+                     else f"按当前设定温度 {temp}°C 打开理想 i6 前排空调")
+    elif action == "off":
+        requested = "关闭理想 i6 前排空调"
+    else:
+        requested = f"将理想 i6 前排空调设定温度调至 {temp}°C（保持开启）"
     signals = snapshot["signals"]
     notes = []
     switch, battery = signals["ac_on"], signals["battery_level"]
@@ -508,6 +519,9 @@ def _submit(config, requested_temp, entries, path, authorize, plan, reader, pare
     action, temp, entity = plan
     command = dict(id=secrets.token_hex(8), generation=ac["generation"], vehicle=vehicle,
                    issued=time(), action=action, temperature=requested_temp, status="unknown")
+    for prior in entries:
+        if prior["vehicle"] == vehicle and not prior.get("notified"):
+            prior["notified"] = True
     entries.append(command)
     authorize()
     # Record uncertainty before the only POST. A crash cannot turn a possibly sent request into a retry.
@@ -523,10 +537,131 @@ def _submit(config, requested_temp, entries, path, authorize, plan, reader, pare
         atomic_write(path, json.dumps(entries))
     except OSError:
         result = "unknown"  # The pre-dispatch record still prevents replay after an I/O failure.
-    answer = {"submitted": "空调请求已提交，车辆执行结果未确认。请稍后查询回读，不要重发。",
+    answer = {"submitted": "空调请求已提交，车辆执行结果未确认，收到回读后会自动提醒，不要重发。",
               "unknown": "空调请求结果未知，请核对理想 App 或查询回读，不要重发。",
               "rejected": "HA 拒绝了空调请求，请核对控制权限，不要重发。"}[result]
     return {"command_id": command["id"], "status": result, "answer": answer}
+
+
+def _notification_text(command: dict, outcome: str, snapshot: dict) -> str:
+    signals = snapshot["signals"]
+    inside = signals.get("inside_temp", {})
+    inside_val = inside.get("value") if inside.get("quality") in ("fresh", "stale") else None
+    target = signals.get("ac_set_temp", {})
+    target_val = target.get("value") if target.get("quality") in ("fresh", "stale") else None
+    action, temp = command["action"], command["temperature"]
+    if outcome == "confirmed":
+        if action == "off":
+            return "理想 i6 前排空调已确认关闭。"
+        if action == "set_temperature":
+            extra = f"，车内当前 {inside_val}°C" if inside_val is not None else ""
+            return f"理想 i6 前排空调设定温度已确认调至 {temp}°C{extra}。"
+        parts = []
+        if temp is not None:
+            parts.append(f"设为 {temp}°C")
+        elif target_val is not None:
+            parts.append(f"当前设定 {target_val}°C")
+        if inside_val is not None:
+            parts.append(f"车内 {inside_val}°C")
+        detail = f"（{'，'.join(parts)}）" if parts else ""
+        return f"理想 i6 前排空调已确认开启{detail}。"
+    # Unconfirmed after the 5-minute observation window: check if switch actually turned on (partial).
+    switch = signals.get("ac_on", {})
+    if (action == "on" and temp is not None and snapshot["offline"] is False
+            and switch.get("quality") in ("fresh", "stale") and switch.get("value") == "开启"
+            and "reportedAt" in switch
+            and command["issued"] < datetime.fromisoformat(switch["reportedAt"]).timestamp() <= command["issued"] + WINDOW):
+        cur = f"（当前仍为 {target_val}°C）" if target_val is not None else ""
+        return f"理想 i6 前排空调已开启，但设定温度未确认变更为 {temp}°C{cur}，可在理想 App 核对。"
+    label = {"on": "开启", "off": "关闭", "set_temperature": f"调至 {temp}°C"}[action]
+    return f"理想 i6 前排空调{label}在 5 分钟内未收到车辆确认回读，请在理想 App 核对，不要重发。"
+
+
+def poll_notifications(db_path, ovsa_dir, *, announce=None, notify_weixin=None) -> int:
+    """Read-only check for pending climate commands; announce to room and push WeChat on confirmation or timeout."""
+    from .manager import PluginManager
+
+    manager = PluginManager("home_car", db_path, ovsa_dir)
+    path = manager.directory / "climate-commands.json"
+    if not path.exists() or path.is_symlink():
+        return 0
+    now = time()
+    try:
+        entries = _read(path, now)
+    except PluginError:
+        return 0
+    pending = [c for c in entries if c["status"] in ("submitted", "unknown") and not c.get("notified")]
+    if not pending:
+        return 0
+
+    state = manager.read()
+    config = state["config"]
+    if not state["enabled"] or config.get("controlDisabled") is not False:
+        return 0
+    ac = config.get("climate")
+    if not isinstance(ac, dict):
+        return 0
+    grants = climate_grants(config)
+    active_voice = [aid for aid, item in grants.items()
+                    if item["voice"] and allowed(manager, config, (aid, item["grant"]))]
+    active_weixin = [aid for aid, item in grants.items()
+                     if not item["voice"] and allowed(manager, config, (aid, item["grant"]))]
+    if not active_voice and not active_weixin:
+        return 0
+
+    active_pending = [c for c in pending if c["vehicle"] == config.get("vehicle")
+                      and c["generation"] == ac.get("generation")]
+    if not active_pending:
+        return 0
+
+    notifications: list[tuple[str, str]] = []
+    try:
+        with manager._edit(".climate.lock"):
+            now = time()
+            entries = _read(path, now)
+            active_pending = [c for c in entries if c["status"] in ("submitted", "unknown")
+                              and not c.get("notified") and c["vehicle"] == config.get("vehicle")
+                              and c["generation"] == ac.get("generation")]
+            if not active_pending:
+                return 0
+            reader, _ = home_car._reader(manager, config)
+            snapshot = reader.snapshot(config["vehicle"], ["climate"])
+            dirty = False
+            for c in active_pending:
+                if now - c["issued"] >= WINDOW:
+                    outcome = "unconfirmed"
+                else:
+                    outcome, _ = _evidence(c, snapshot)
+                    if outcome != "confirmed":
+                        continue
+                    c["status"] = "confirmed"
+                c["notified"] = True
+                dirty = True
+                notifications.append((c["id"], _notification_text(c, outcome, snapshot)))
+            if dirty:
+                atomic_write(path, json.dumps(entries))
+    except (PluginError, client.Problem, OSError):
+        return 0
+
+    sent = 0
+    for cid, text in notifications:
+        delivered = False
+        if active_voice and announce is not None:
+            try:
+                announce(text)
+                delivered = True
+            except Exception:
+                pass
+        if active_weixin and notify_weixin is not None:
+            for aid in active_weixin:
+                try:
+                    notify_weixin(aid, f"car-climate-{cid}", text)
+                    delivered = True
+                except Exception:
+                    pass
+        if delivered:
+            sent += 1
+    return sent
 
 
 def _validate_confirm(args: dict) -> tuple[str, str]:
@@ -591,7 +726,7 @@ def call(manager, config, name, session, args):
                     "status": "needs_confirmation",
                     "confirmation_id": draft["id"],
                     "expires_in_seconds": CONFIRM_TTL,
-                    "answer": _question(proposed, snapshot),
+                    "answer": _question(proposed, snapshot, args.get("temperature")),
                     "next_step": (
                         "请立即停止工具调用，直接向用户复述 answer 并等待用户下一轮明确回复。"
                         "严禁在同一轮自行调用 confirm_car_climate。"

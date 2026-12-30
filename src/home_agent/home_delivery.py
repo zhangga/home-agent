@@ -135,6 +135,7 @@ class HouseholdDispatcher:
         self.weixin_timeout_s = max(1.0, float(weixin_timeout_s))
         self.on_room_announce = on_room_announce
         self.weather_fetcher = weather_fetcher
+        self._car_next_check = 0.0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -237,6 +238,7 @@ class HouseholdDispatcher:
             "relays_dispatched": 0,
             "weixin_confirmed": 0,
             "room_fallbacks": 0,
+            "car_climate_notified": 0,
         }
 
         # 1. Due schedules -> enqueue as immediate relays
@@ -329,7 +331,33 @@ class HouseholdDispatcher:
             elif outcome == "queued_room":
                 counts["room_fallbacks"] += 1
 
+        # 4. Read-only car climate confirmation watcher (zero plugin/HA import when unused)
+        if self.on_room_announce is not None:
+            counts["car_climate_notified"] = self._check_car_climate(current)
+
         return counts
+
+    def _check_car_climate(self, current: datetime) -> int:
+        now_mono = time.monotonic()
+        if now_mono < self._car_next_check:
+            return 0
+        ledger = self.store.db_path.parent / "plugins" / "home_car" / "climate-commands.json"
+        if not ledger.is_file():
+            return 0
+        self._car_next_check = now_mono + 15.0
+        try:
+            from .plugins.car_climate import poll_notifications
+
+            return poll_notifications(
+                self.store.db_path,
+                self.ovsa_dir,
+                announce=self.on_room_announce,
+                notify_weixin=lambda aid, nid, text: leave_owner_notice(
+                    self.ovsa_dir, aid, notice_id=nid, kind="car_climate", text=text, now=current,
+                ),
+            )
+        except Exception:
+            return 0
 
     def _queue_room(self, relay: dict[str, Any], current: datetime, reason: str = "") -> str:
         blocked_reason = _room_blocked_reason(self.store, current)

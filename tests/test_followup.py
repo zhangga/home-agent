@@ -182,6 +182,25 @@ class FollowupTest(unittest.TestCase):
         weights.return_value[0] = [0.5, 0.2, 0.05, 0.1]
         self.assertEqual(followup.judge_followup("问题", "回答", "新话"), "follow")
 
+    @patch("home_agent.followup._classify_followup", return_value="follow")
+    @patch("home_agent.followup._embed")
+    @patch("home_agent.followup._weights")
+    def test_confirmation_question_passes_short_reply_to_stage2_unless_echo(self, weights, embed, check):
+        embed.return_value = np.eye(3)
+        weights.return_value = np.array([[0, 0.1, 0, 0.8], [0] * 4, [0] * 4])
+        # Statement answer still blocks high-aside short utterance at Stage 1.
+        self.assertEqual(followup.judge_followup("开空调", "已关闭。", "好的"), "ignore")
+        check.assert_not_called()
+        # Question/confirmation answer bypasses Stage 1 static drop so Stage 2 judges with context.
+        prompt = "确认要按当前设定温度 19°C 打开理想 i6 前排空调吗？确认请回复「确认」，不想操作请说「取消」。"
+        self.assertEqual(followup.judge_followup("开空调", prompt, "好的"), "follow")
+        check.assert_called_once_with("开空调", prompt, "好的")
+        check.reset_mock()
+        # Clear echo is still rejected before Stage 2.
+        embed.return_value[2, 0] = 0.96
+        self.assertEqual(followup.judge_followup("开空调", prompt, "确认请回复"), "ignore")
+        check.assert_not_called()
+
     @unittest.skipUnless(os.getenv("HOME_AGENT_TEST_OLLAMA") == "1", "requires local Ollama models")
     def test_local_models(self):
         for question, answer, text, expected in [
@@ -200,6 +219,11 @@ class FollowupTest(unittest.TestCase):
             ("今天有什么课？", "下午五点有英语课。", "发我微信吧", "follow"),
             ("明天天气怎么样？", "", "不对，我问的是后天", "correct"),
             ("明天天气怎么样？", "明天有雨，出门带伞。", "不对，我问的是明天几点下雨", "correct"),
+            ("帮我把车里空调打开", "确认要按当前设定温度 19°C 打开理想 i6 前排空调吗？确认请回复「确认」，不想操作请说「取消」。", "确认", "follow"),
+            ("帮我把车里空调打开", "确认要按当前设定温度 19°C 打开理想 i6 前排空调吗？确认请回复「确认」，不想操作请说「取消」。", "好的", "follow"),
+            ("帮我把车里空调打开", "确认要按当前设定温度 19°C 打开理想 i6 前排空调吗？确认请回复「确认」，不想操作请说「取消」。", "开吧", "follow"),
+            ("帮我把车里空调打开", "确认要按当前设定温度 19°C 打开理想 i6 前排空调吗？确认请回复「确认」，不想操作请说「取消」。", "算了", "follow"),
+            ("帮我把车里空调打开", "确认要按当前设定温度 19°C 打开理想 i6 前排空调吗？确认请回复「确认」，不想操作请说「取消」。", "妈妈过来吃饭", "ignore"),
         ]:
             with self.subTest(text=text):
                 self.assertEqual(followup.judge_followup(question, answer, text), expected)

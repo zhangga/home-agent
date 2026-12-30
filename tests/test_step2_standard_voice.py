@@ -694,6 +694,24 @@ class SpokenTransitionTest(_RoomVoiceCase):
         self.assertNotIn("锁门", self.events.getvalue())
         self.assertNotIn("杯子", self.events.getvalue())
 
+    def test_short_confirmation_passes_filler_filter_when_assistant_asks_question(self):
+        self.wake.judge = Mock(return_value="follow")
+        self.ask()
+        self.reply("今天晴。")
+        self.wait_for(lambda: self.wake.recent_turns())
+        self.say("好的")
+        self.wake.judge.assert_not_called()
+        self.wake.consume(_FakeJob(speech_end_at=time.monotonic()), "麦克，帮我把车里空调打开。", None)
+        self.wait_for(lambda: len(self.events.getvalue().splitlines()) == 2)
+        self.mid = json.loads(self.events.getvalue().splitlines()[-1])["message"]["id"]
+        prompt = "确认要按当前设定温度 19°C 打开理想 i6 前排空调吗？确认请回复「确认」，不想操作请说「取消」。"
+        self.reply(prompt)
+        self.wait_for(lambda: len(self.wake.recent_turns()) >= 2)
+        self.say("好的")
+        self.wake.judge.assert_called_once_with("帮我把车里空调打开。", prompt.replace("°C", "度"), "好的")
+        self.wait_for(lambda: len(self.events.getvalue().splitlines()) == 3)
+        self.assertIn("好的", self.events.getvalue().splitlines()[-1])
+
     def test_followup_waits_for_playback_and_preserves_speaker(self):
         release = threading.Event()
         self.addCleanup(release.set)

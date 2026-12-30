@@ -31,7 +31,7 @@ from pypinyin import Style, lazy_pinyin
 
 from .alarm_audio import AlarmPlayback, RING_LEVELS
 from .family_notes import FamilyNotes
-from .followup import judge_followup, prepare_followup_weights, warm_followup_models
+from .followup import expects_reply, judge_followup, prepare_followup_weights, warm_followup_models
 from .home_delivery import play_next_room_relay
 from .home_store import HouseholdStore
 from .home_voice_bridge import HomeVoiceBridge, VoiceReply, VoiceTurnStream
@@ -57,6 +57,7 @@ _STOP_WORDS = frozenset({
 _CANCEL_RELAY_WORDS = frozenset({
     "取消", "别发了", "不要发了", "不用发了", "取消发送", "取消传话", "算了", "先别发",
 })
+_NOISE_FILLERS = frozenset({"", "噢", "哦", "啊", "呃"})
 _FILLER_WORDS = frozenset({
     "", "嗯", "嗯嗯", "噢", "哦", "啊", "呃", "好", "好的", "行",
     "我知道了", "嗯我知道了", "知道了", "谢谢", "好的谢谢",
@@ -868,7 +869,8 @@ class StandardVoiceWake:
             # 3. Only related speech can take over an ongoing conversation.
             item = self._dialogue_locked()
             if item is not None and not prefix:
-                if (normalized in _FILLER_WORDS or now - end > 8
+                fillers = _NOISE_FILLERS if expects_reply(item.answer) else _FILLER_WORDS
+                if (normalized in fillers or now - end > 8
                         or (item.speech_end is not None and end < item.speech_end)):
                     return True
                 candidate = _Candidate(text.strip(), speaker, job.invalidated or item.epoch, end)
